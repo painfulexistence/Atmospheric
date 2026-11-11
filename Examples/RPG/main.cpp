@@ -2,7 +2,6 @@
 #include "components.hpp"
 #include "dialogue_ui_page.hpp"
 #include "hud_ui_page.hpp"
-#include "world_components.hpp"
 #include <Atmospheric/gfx_factory.hpp>
 #include <Atmospheric/lighting_2d.hpp>
 #include <Atmospheric/tilemap_2d.hpp>
@@ -39,8 +38,12 @@ class RPGGame : public Application {
     rpgui::Quad _fade;// full-screen fade/transition overlay
 
     // ── camera ─────────────────────────────────────────────────────────
-    float _camX = 0, _camY = 0;
+    Camera2DComponent* _camera = nullptr;// screen-space 2D follow camera (engine component)
     int _screenW = 800, _screenH = 600;
+
+    glm::vec2 CamOffset() const {
+        return _camera ? _camera->GetOffset() : glm::vec2(0.0f);
+    }
 
     // ── game state ─────────────────────────────────────────────────────
     GameMode _mode = GameMode::Explore;
@@ -361,10 +364,14 @@ public:
         // Tilemap + 2D lighting as Canvas components (replace the old immediate
         // Tilemap2D::Draw / LightingSystem2D::Apply). The tilemap reads the
         // hand-rolled camera each frame; lights are already in screen space.
+        // 2D follow camera (engine component) — replaces the old hand-rolled camX/camY.
+        _camera =
+            static_cast<Camera2DComponent*>(CreateGameObject()->AddComponent<Camera2DComponent>(_screenW, _screenH));
+
         _tilemapGO = CreateGameObject();
         _tilemapGO->SetName("Tilemap");
         _tilemapGO->AddComponent<TilemapComponent>(
-            _tilemap.get(), _tilesetTex, [this]() { return glm::vec2(_camX, _camY); }, _screenW, _screenH
+            _tilemap.get(), _tilesetTex, _camera->OffsetGetter(), _screenW, _screenH
         );
         _lightingGO = CreateGameObject();
         _lightingGO->SetName("Lighting");
@@ -456,15 +463,6 @@ private:
         return FlipbookClip::FromGrid(name, 4, 2, cells, dur);
     }
 
-    void CameraFollow(float tcx, float tcy) {
-        _camX = tcx - _screenW * 0.5f;
-        _camY = tcy - _screenH * 0.5f;
-    }
-    void CameraClamp(int mapW, int mapH) {
-        _camX = std::clamp(_camX, 0.0f, static_cast<float>(mapW - _screenW));
-        _camY = std::clamp(_camY, 0.0f, static_cast<float>(mapH - _screenH));
-    }
-
     void StartBattle(int enemyIdx) {
         if (_battleComp) _battleComp->StartBattle(enemyIdx);
     }
@@ -499,16 +497,17 @@ private:
             }
         }
 
-        CameraFollow(_player.cx(), _player.cy());
-        CameraClamp(_tilemap->GetPixelWidth(), _tilemap->GetPixelHeight());
+        _camera->Follow({ _player.cx(), _player.cy() });
+        _camera->ClampToMap(_tilemap->GetPixelWidth(), _tilemap->GetPixelHeight());
+        const glm::vec2 cam = _camera->GetOffset();
 
         _lighting.lights.clear();
-        _lighting.lights.push_back({ _player.cx() - _camX, _player.cy() - _camY, 1.0f, 0.9f, 0.7f, 120.0f, 1.5f });
+        _lighting.lights.push_back({ _player.cx() - cam.x, _player.cy() - cam.y, 1.0f, 0.9f, 0.7f, 120.0f, 1.5f });
         for (const auto& e : _enemies) {
             if (!e.alive || !e.aggro) continue;
             float dx = e.cx() - _player.cx(), dy = e.cy() - _player.cy();
             if (dx * dx + dy * dy > 250.0f * 250.0f) continue;
-            _lighting.lights.push_back({ e.cx() - _camX, e.cy() - _camY, 1, 0.3f, 0.2f, 80, 0.7f });
+            _lighting.lights.push_back({ e.cx() - cam.x, e.cy() - cam.y, 1, 0.3f, 0.2f, 80, 0.7f });
         }
     }
 
@@ -517,22 +516,23 @@ private:
     // frame; `visible` is false only on the battle screen. The tilemap and
     // lighting components read the world/camera themselves via their getters.
     void SyncWorldView(bool visible) {
+        const glm::vec2 cam = CamOffset();
         if (_tilemapGO) _tilemapGO->SetActive(visible);
         if (_lightingGO) _lightingGO->SetActive(visible);
 
         if (_playerAnimGO) {
             _playerAnimGO->SetActive(visible);
-            if (visible) _playerAnimGO->SetPosition(glm::vec3(_player.cx() - _camX, _player.cy() - _camY, 0.0f));
+            if (visible) _playerAnimGO->SetPosition(glm::vec3(_player.cx() - cam.x, _player.cy() - cam.y, 0.0f));
         }
         for (size_t i = 0; i < _enemyViewGOs.size(); i++) {
             bool alive = visible && _enemies[i].alive;
             _enemyViewGOs[i]->SetActive(alive);
             if (alive)
-                _enemyViewGOs[i]->SetPosition(glm::vec3(_enemies[i].cx() - _camX, _enemies[i].cy() - _camY, 0.0f));
+                _enemyViewGOs[i]->SetPosition(glm::vec3(_enemies[i].cx() - cam.x, _enemies[i].cy() - cam.y, 0.0f));
         }
         for (size_t i = 0; i < _npcViewGOs.size(); i++) {
             _npcViewGOs[i]->SetActive(visible);
-            if (visible) _npcViewGOs[i]->SetPosition(glm::vec3(_npcs[i].cx() - _camX, _npcs[i].cy() - _camY, 0.0f));
+            if (visible) _npcViewGOs[i]->SetPosition(glm::vec3(_npcs[i].cx() - cam.x, _npcs[i].cy() - cam.y, 0.0f));
         }
     }
 

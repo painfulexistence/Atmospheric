@@ -78,22 +78,32 @@ the C++ arrow handling.
 The explore world was moved onto Canvas components too, so the example now
 issues **no immediate `gfx->Draw*` calls at all**:
 
-- `TilemapComponent` (`world_components.hpp`) — a `CanvasDrawable` that mirrors
-  `Tilemap2D::Draw`'s cull + UV math but emits batched textured quads.
+- `TilemapComponent` (engine: `Atmospheric/tilemap_component.hpp`) — a
+  `CanvasDrawable` that mirrors `Tilemap2D::Draw`'s cull + UV math but emits
+  batched textured quads.
 - entity **SpriteComponents** for player / enemies / NPCs, driven by their
   `FlipbookComponent`s and repositioned each frame from the camera.
-- `Lighting2DComponent` — a `CanvasDrawable` replicating `LightingSystem2D::Apply`
-  (ambient overlay + soft light rings) through the batch renderer, on
-  `LAYER_EFFECTS` (above the sprites, below the RmlUi HUD).
+- `Lighting2DComponent` (engine: `Atmospheric/lighting_2d_component.hpp`) — a
+  `CanvasDrawable` replicating `LightingSystem2D::Apply` (ambient overlay + soft
+  light rings) through the batch renderer, on `LAYER_EFFECTS` (above the sprites,
+  below the RmlUi HUD).
 - the transition/fade is a Canvas quad whose alpha is driven each frame.
 
-These still use the example's hand-rolled scrolling camera (screen-space ortho):
-`TilemapComponent` takes a camera-offset getter and the sprites are repositioned
-to `world − camera`. The cleaner end state is an engine **2D orthographic
-follow-camera** so these draw in world space and scroll for free — but note the
-CanvasPass uses one camera for *all* canvas layers, so adding a follow-camera
-means resetting it (or keeping battle UI on RmlUi, as here) so the fixed-position
-battle visuals still line up. Left as a follow-up.
+These three plus a reusable **`Camera2DComponent`** (engine:
+`Atmospheric/camera_2d_component.hpp`) are now engine components, header-only so
+any 2D game can use them. The camera is **screen-space** (top-left origin, +Y
+down): `Follow()` + `ClampToMap()` + `GetOffset()`, exactly the `camX/camY` the
+tilemap and `SpriteComponent` already speak — it replaces the RPG's hand-rolled
+`CameraFollow`/`CameraClamp`.
+
+It deliberately does **not** drive the perspective/ortho `CameraComponent`.
+`CameraComponent::SetOrthographic` builds `glm::ortho(-w/2, w/2, -h/2, h/2)` —
+centred on the origin with **+Y up**, i.e. upside-down relative to 2D tile space
+(top-left, +Y down) — and no example exercises that CanvasPass path. Adopting it
+for 2D would need a Y-flip in the camera/CanvasPass **and** a per-mode reset
+(the CanvasPass uses one camera for *all* canvas layers, so the fixed-position
+battle visuals would otherwise scroll off). That engine-side change — ortho 2D
+support in `CameraComponent`/CanvasPass — is the remaining follow-up.
 
 Known cosmetic notes: the battle portrait's idle animation may freeze while the
 player's world view GameObject is inactive during battle; and the startup
@@ -124,14 +134,15 @@ The `DialogueBox` here is the seed; a real narrative game still needs:
 - `DialogueBoxComponent` (done, minimal), `ChoiceMenuComponent`,
   `PortraitComponent`, a generic `MenuListComponent` (to remove the duplicated
   battle/skill/item selection logic), and a `Backlog/History` view.
-- `TilemapComponent` / `Lighting2DComponent` now exist (in the example, as
-  `CanvasDrawable`s); promoting them into the engine + adding a 2D follow-camera
-  would let any game leave immediate mode without the hand-rolled camera.
+- `TilemapComponent` / `Lighting2DComponent` / `Camera2DComponent` are now
+  engine components (header-only). Remaining: a true ortho 2D camera path
+  (Y-flip + per-mode reset in `CameraComponent`/CanvasPass) so world sprites draw
+  in world space instead of being repositioned each frame.
 
 ## 4. Files
 
 - `ui_kit.hpp` — Canvas `Quad` / `Sprite` handles.
-- `world_components.hpp` — `TilemapComponent` / `Lighting2DComponent` (`CanvasDrawable`s).
+- engine `Atmospheric/{tilemap_component,lighting_2d_component,camera_2d_component}.hpp` — reusable 2D world components (header-only).
 - `hud_ui_page.hpp`, `battle_ui_page.hpp`, `dialogue_ui_page.hpp` — `UIPageComponent` subclasses.
 - `assets/ui/{hud,battle,dialogue}.{rml,rcss}` — the documents.
 - `components.hpp` — `BattleSystemComponent` now drives a Canvas `BattleScene` + the RmlUi `BattleUIPage`; all `DrawBattle*` removed.
