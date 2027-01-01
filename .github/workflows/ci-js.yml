@@ -29,8 +29,13 @@ jobs:
     name: JavaScript library
     runs-on: ubuntu-latest
 
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
+
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - uses: actions/setup-node@v4
         with:
@@ -58,18 +63,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config
 
-      - name: Check out vcpkg
-        uses: actions/checkout@v4
-        with:
-          repository: microsoft/vcpkg
-          path: vcpkg
-
-      - name: Cache vcpkg packages
+      - name: Cache vcpkg binary cache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/vcpkg/archives
-          key: vcpkg-js-${{ hashFiles('vcpkg.json', 'triplets/wasm32-emscripten.cmake') }}
-          restore-keys: vcpkg-js-
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-bin-js-${{ hashFiles('vcpkg.json', 'triplets/wasm32-emscripten.cmake') }}
+          restore-keys: vcpkg-bin-js-
+
+      - name: Ensure vcpkg binary cache directory exists
+        run: mkdir -p .vcpkg-cache
 
       - name: Build
         run: ./scripts/buildJs.sh webgl webgl-threads
