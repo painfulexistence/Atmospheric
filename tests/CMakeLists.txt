@@ -33,3 +33,13 @@ target_link_libraries(net_tests PRIVATE Catch2::Catch2WithMain)
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 include(Catch)
 catch_discover_tests(net_tests)
+
+# The batcher's CPU half is free of the graphics stack too; it needs only glm.
+find_package(glm CONFIG REQUIRED)
+add_executable(batch_tests
+    batch_geometry_test.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/src/batch_geometry.cpp
+)
+target_include_directories(batch_tests PRIVATE ${CMAKE_SOURCE_DIR}/Engine/include/Atmospheric)
+target_link_libraries(batch_tests PRIVATE Catch2::Catch2WithMain glm::glm)
+catch_discover_tests(batch_tests)

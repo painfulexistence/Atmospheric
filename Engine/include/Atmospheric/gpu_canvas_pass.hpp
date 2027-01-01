@@ -15,8 +15,9 @@
 // has a live WGPUDevice (async browser init).
 class GPUCanvasPass {
 public:
-    static constexpr int MAX_VERTS = 32768;// 8192 quads × 4
-    static constexpr int MAX_INDICES = 49152;// 8192 quads × 6
+    // What the geometry buffers start with; they grow when a frame needs more.
+    static constexpr int INITIAL_VERTS = 32768;// 8192 quads × 4
+    static constexpr int INITIAL_INDICES = 49152;// 8192 quads × 6
     // Full 3D position: WorldCanvasPass feeds world-space vertices through a
     // perspective viewProj, so z must survive to the shader (dropping it
     // projects every world sprite onto the z=0 plane — they vanish).
@@ -130,6 +131,8 @@ struct VOut {
     static RenderState _toRenderState(BlendMode m);
     static GpuPipelineBuilder::Blend _mapBlend(BlendMode m);
     static const std::vector<GpuVertexAttr>& _quadAttrs();
+    // Makes `buffer` hold at least `size` bytes; the contents are not kept.
+    void _reserve(WGPUBuffer& buffer, uint64_t size, WGPUBufferUsage usage);
 
     WGPUDevice _device = nullptr;
     WGPUQueue _queue = nullptr;

@@ -2,6 +2,7 @@
 #include "gpu_canvas_pass.hpp"
 #include "gfx_factory.hpp"
 #include "gpu_pipeline.hpp"
+#include <algorithm>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
@@ -31,18 +32,12 @@ void GPUCanvasPass::_init(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat 
 
     // ── Buffers (one geometry pair per pass variant — see header) ──────────
     for (uint32_t s = 0; s < UNIFORM_SLOT_COUNT; ++s) {
-        {
-            WGPUBufferDescriptor d{};
-            d.size = static_cast<uint64_t>(MAX_VERTS) * FLOATS_PER_VERT * sizeof(float);
-            d.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-            _vertexBufs[s] = wgpuDeviceCreateBuffer(device, &d);
-        }
-        {
-            WGPUBufferDescriptor d{};
-            d.size = static_cast<uint64_t>(MAX_INDICES) * sizeof(uint32_t);
-            d.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
-            _indexBufs[s] = wgpuDeviceCreateBuffer(device, &d);
-        }
+        _reserve(
+            _vertexBufs[s],
+            static_cast<uint64_t>(INITIAL_VERTS) * FLOATS_PER_VERT * sizeof(float),
+            WGPUBufferUsage_Vertex
+        );
+        _reserve(_indexBufs[s], static_cast<uint64_t>(INITIAL_INDICES) * sizeof(uint32_t), WGPUBufferUsage_Index);
     }
     {
         // One 256-byte slot per pass variant (world / screen / UI), selected
@@ -121,8 +116,20 @@ void GPUCanvasPass::_init(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat 
     // via dynamic offset in Render().
     _uniformBG = GpuBindGroupBuilder(device, _uniformBGL).buffer(0, _uniformBuf, 64).build();
 
-    _verts.reserve(static_cast<size_t>(MAX_VERTS) * FLOATS_PER_VERT);
-    _indices.reserve(static_cast<size_t>(MAX_INDICES));
+    _verts.reserve(static_cast<size_t>(INITIAL_VERTS) * FLOATS_PER_VERT);
+    _indices.reserve(static_cast<size_t>(INITIAL_INDICES));
+}
+
+void GPUCanvasPass::_reserve(WGPUBuffer& buffer, uint64_t size, WGPUBufferUsage usage) {
+    const uint64_t current = buffer ? wgpuBufferGetSize(buffer) : 0;
+    if (size <= current) return;
+    // Releasing is safe even if this frame already recorded the old buffer: the
+    // command buffer keeps it alive until it has run.
+    if (buffer) wgpuBufferRelease(buffer);
+    WGPUBufferDescriptor d{};
+    d.size = std::max(size, current * 2);
+    d.usage = usage | WGPUBufferUsage_CopyDst;
+    buffer = wgpuDeviceCreateBuffer(_device, &d);
 }
 
 const std::vector<GpuVertexAttr>& GPUCanvasPass::_quadAttrs() {
@@ -308,6 +315,8 @@ void GPUCanvasPass::Render(
     const uint32_t slot = toSwapchain ? 2u : depthTest ? 1u : 0u;
     const uint32_t uniformOff = slot * UNIFORM_SLOT_STRIDE;
     wgpuQueueWriteBuffer(_queue, _uniformBuf, uniformOff, glm::value_ptr(vp), 64);
+    _reserve(_vertexBufs[slot], _verts.size() * sizeof(float), WGPUBufferUsage_Vertex);
+    _reserve(_indexBufs[slot], _indices.size() * sizeof(uint32_t), WGPUBufferUsage_Index);
     wgpuQueueWriteBuffer(_queue, _vertexBufs[slot], 0, _verts.data(), _verts.size() * sizeof(float));
     wgpuQueueWriteBuffer(_queue, _indexBufs[slot], 0, _indices.data(), _indices.size() * sizeof(uint32_t));
 

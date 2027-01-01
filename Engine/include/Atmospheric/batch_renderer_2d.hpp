@@ -60,7 +60,8 @@ public:
     void Init();
     void Shutdown();
 
-    // Flush current batch (use when changing blend mode mid-pass, etc.)
+    // Ends the current batch and starts an empty one (use when changing blend
+    // mode mid-pass, etc.). On WebGPU the batch is kept for DrainToCommands().
     void Flush();
 
     // Blend mode control
@@ -151,7 +152,7 @@ public:
     void ResetStats();
 
     // Drain the current CPU vertex/index buffer into backend-agnostic BatchDrawCommands
-    // without executing any GL calls. Vertices are grouped by texture ID. Resets the buffer.
+    // without executing any GL calls, in the order the geometry was drawn. Resets the buffer.
     // Used by the WebGPU CanvasPass to collect drawable geometry without GL side-effects.
     std::vector<BatchDrawCommand> DrainToCommands();
 
@@ -161,7 +162,10 @@ private:
     void EndBatch();
 
     void StartBatch();
-    void NextBatch();
+    // Ends the batch if this much more does not fit in it.
+    void Reserve(size_t vertexCount, size_t indexCount);
+    // Moves the staged geometry into the commands DrainToCommands() returns.
+    void CloseBatch();
 
     struct Renderer2DData;
     std::unique_ptr<Renderer2DData> m_Data;
