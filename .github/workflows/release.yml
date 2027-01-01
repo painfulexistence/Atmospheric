@@ -60,6 +60,7 @@ jobs:
             CMakeLists.txt
             CMakePresets.json
             vcpkg.json
+            ports
             scripts/checkEmscriptenVersion.sh
 
       - name: Read Emscripten version

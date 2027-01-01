@@ -17,6 +17,13 @@ endif()
 # Custom triplets (Android, iOS, etc.) override vcpkg community triplets.
 # Must be set before vcpkg.cmake is included.
 list(APPEND VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_LIST_DIR}/triplets")
+
+# Ports of our own for packages the registry can no longer download (see the
+# comment in each). cmake/InstallDependencies.cmake and
+# Examples/3DBasics/platforms/ios/CMakeLists.txt set up vcpkg on their own and
+# need the same line.
+list(APPEND VCPKG_OVERLAY_PORTS "${CMAKE_CURRENT_LIST_DIR}/ports")
+
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake/helpers")
 
 if(VCPKG_TARGET_TRIPLET STREQUAL "wasm32-emscripten" AND NOT VCPKG_CHAINLOAD_TOOLCHAIN_FILE)

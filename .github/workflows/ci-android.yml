@@ -35,6 +35,7 @@ jobs:
             CMakeLists.txt
             CMakePresets.json
             vcpkg.json
+            ports
 
       - name: Check NDK version pin matches vcpkg triplets
         run: ./scripts/checkNdkVersion.sh

@@ -32,6 +32,7 @@ jobs:
             CMakeLists.txt
             CMakePresets.json
             vcpkg.json
+            ports
 
       - name: Install vcpkg
         uses: actions/checkout@v4

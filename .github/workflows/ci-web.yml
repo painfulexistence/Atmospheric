@@ -28,6 +28,7 @@ jobs:
             CMakeLists.txt
             CMakePresets.json
             vcpkg.json
+            ports
 
       - name: Detect required Emscripten version
         id: emsdk-version
@@ -120,6 +121,7 @@ jobs:
             CMakeLists.txt
             CMakePresets.json
             vcpkg.json
+            ports
 
       - name: Detect required Emscripten version
         id: emsdk-version
