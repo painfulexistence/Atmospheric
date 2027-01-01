@@ -438,6 +438,10 @@ void Window::MainLoop(std::function<void(float, float)> callback) {
 #endif
 }
 
+void Window::SwapBuffers() {
+    SDL_GL_SwapWindow(static_cast<SDL_Window*>(_internal));
+}
+
 void Window::ToggleFullscreen() {
 }
 
