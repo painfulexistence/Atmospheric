@@ -311,13 +311,15 @@ FileSystem::Bytes FileSystem::ConsumeSync(const std::string& path) {
             return result;
         }
     }
-#ifndef __EMSCRIPTEN__
-    // Native: fall back to disk read on cache miss.
-    return ReadFromDisk(normPath);
-#else
-    ENGINE_LOG("[FileSystem] ConsumeSync cache miss on web: '{}' — call Prefetch first", normPath);
-    return {};
+    // Cache miss: read from disk; on the web that is MEMFS, which --preload-file
+    // filled at link time.
+    auto bytes = ReadFromDisk(normPath);
+#ifdef __EMSCRIPTEN__
+    if (bytes.empty()) {
+        ENGINE_LOG("[FileSystem] ConsumeSync: '{}' not in cache or MEMFS — call Prefetch first", normPath);
+    }
 #endif
+    return bytes;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
