@@ -21,6 +21,9 @@ on:
       - '.github/workflows/ci-js.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   js:
     name: JavaScript library

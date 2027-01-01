@@ -18,28 +18,28 @@ EM_JS(void, UseModuleCanvas, (), { specialHTMLTargets["#canvas"] = Module["canva
 
 // GLFW listens for keys on the whole window and swallows Backspace and Tab, even
 // while the player types into a text field of the page. Leave those events alone.
+// (clang-format would take the JavaScript for C++ and break it.)
+// clang-format off
 EM_JS(void, IgnoreKeysTypedIntoThePage, (), {
-    const typing = (event) => {
-        const target = event.target;
-        return target && (target.isContentEditable || / ^(INPUT | TEXTAREA | SELECT) $ /.test(target.tagName));
-    };
-    const listeners = { "keydown" : GLFW.onKeydown, "keypress" : GLFW.onKeyPress, "keyup" : GLFW.onKeyup };
+    const fields = ['INPUT', 'TEXTAREA', 'SELECT'];
+    const typing = ({ target }) => target && (target.isContentEditable || fields.includes(target.tagName));
+    const listeners = { keydown: GLFW.onKeydown, keypress: GLFW.onKeyPress, keyup: GLFW.onKeyup };
     const added = [];
     for (const type in listeners) {
         const listener = listeners[type];
         window.removeEventListener(type, listener, true);
         // A release still goes through: the key may have been pressed in the game.
         const filtered = (event) => {
-            if (type == = "keyup" || !typing(event)) listener(event);
+            if (type === 'keyup' || !typing(event)) listener(event);
         };
         window.addEventListener(type, filtered, true);
-        added.push([ type, filtered ]);
+        added.push([type, filtered]);
     }
-    Module["removeKeyListeners"] = () => {
-        for (const[type, filtered] of added)
-            window.removeEventListener(type, filtered, true);
+    Module['removeKeyListeners'] = () => {
+        for (const [type, filtered] of added) window.removeEventListener(type, filtered, true);
     };
 });
+// clang-format on
 
 // On WebGPU this waits for the browser to hand out a device, so the call returns
 // a promise there (Asyncify); callers await it either way.
