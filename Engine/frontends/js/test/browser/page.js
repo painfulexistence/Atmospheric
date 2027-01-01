@@ -23,9 +23,9 @@ await app.init({
 document.body.append(app.canvas);
 window.app = app;
 window.PIXI = PIXI;
-const scene = new Map(Object.entries(scenes)).get(query.get('scene'));
-if (scene) {
-    await scene(app.stage, PIXI, app);
+for (const [name, draw] of Object.entries(scenes)) {
+    if (name !== query.get('scene')) continue;
+    await draw(app.stage, PIXI, app);
     app.render();
 }
 window.ready = true;
