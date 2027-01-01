@@ -269,6 +269,8 @@ public:
         Multiply,// dst, 0
         Screen,// 1,     1-src
         Premultiplied,// 1,     1-src.a
+        PremultipliedAdditive,// 1, 1
+        PremultipliedMultiply,// dst, 1-src.a
     };
 
     // Enable standard src-alpha / one-minus-src-alpha blending (kept for

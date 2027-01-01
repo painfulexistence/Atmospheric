@@ -61,7 +61,8 @@ void TransformComponent::SetWorldTransform(const glm::mat4& transform) {
 }
 
 void TransformComponent::SyncWorldTransform(const glm::mat4& transform) {
-    SetWorldTransform(transform);
+    // A rigidbody's transform has no scale; keep the object's own.
+    SetWorldTransform(transform * glm::scale(glm::mat4(1.0f), _scale));
 }
 
 // Update local matrix from P/R/S

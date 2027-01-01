@@ -99,7 +99,7 @@ public:
 
     glm::mat4 GetTransform() const;// World space
 
-    glm::vec3 GetVelocity();
+    glm::vec3 GetVelocity() const;
     void SetVelocity(glm::vec3 value);
 
     void SetActive(bool value) {

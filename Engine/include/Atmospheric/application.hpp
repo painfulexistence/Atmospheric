@@ -45,6 +45,7 @@ struct AppConfig {
     bool windowFloating = false;
     bool fullscreen = false;
     bool vsync = true;
+    int windowSamples = 4;// MSAA of the window itself (UI edges); 0 = off. OpenGL only.
     bool enableAudio = true;
     bool enableGraphics3D = true;
     bool enablePhysics3D = true;
@@ -91,7 +92,14 @@ public:
     explicit Application(AppConfig config = {});
     virtual ~Application();
 
+    // Runs the app until it quits: Start(), then the window's own main loop.
     void Run();
+
+    // Run() in two halves, for a host that owns the loop (the JavaScript
+    // frontend steps the engine from the page's requestAnimationFrame).
+    void Start();// initialise every subsystem, then OnInit()
+    void Step(float dt);// update, render and present one frame
+
     void DestroyEntities();
 
     virtual void OnInit() {
@@ -222,6 +230,9 @@ protected:
 
     void Quit();
 
+    // For apps that build their world in code: start updating without a scene
+    // file (GoScene and LoadEditorScene do this once their scene is loaded).
+    void StartEmptyScene();
 
     float GetWindowTime();
     void SetWindowTime(float time);
@@ -285,6 +296,7 @@ private:
     EditorLayer* _editorLayer = nullptr;
 #endif
 
+    void RunFrame(float currTime, float deltaTime);
     void Update(const FrameData& frame);
     void Render(
         const FrameData& frame

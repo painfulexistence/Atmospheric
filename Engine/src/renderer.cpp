@@ -451,8 +451,12 @@ void Renderer::RenderFrame(GraphicsSubsystem* ctx, float dt) {
         GPUCommandEncoder gpuEnc;
         gpuEnc.encoder = wgpuDeviceCreateCommandEncoder(GfxFactory::GetWebGPUDevice(), nullptr);
 
-        sceneRT->Clear(clearColor);
-        _renderGraph->Render(ctx, *this, &gpuEnc);
+        if (sceneEnabled) {
+            sceneRT->Clear(clearColor);
+            _renderGraph->Render(ctx, *this, &gpuEnc);
+        } else {
+            RenderUIOnly(ctx, &gpuEnc);
+        }
 
         WGPUCommandBufferDescriptor cmdDesc{};
         WGPUCommandBuffer cmdBuffer = wgpuCommandEncoderFinish(gpuEnc.encoder, &cmdDesc);
@@ -464,11 +468,44 @@ void Renderer::RenderFrame(GraphicsSubsystem* ctx, float dt) {
     } else
 #endif
     {
-        _renderGraph->Render(ctx, *this);
+        if (sceneEnabled) {
+            _renderGraph->Render(ctx, *this);
+        } else {
+            RenderUIOnly(ctx, nullptr);
+        }
     }
 
     _hudQueue.clear();
     _canvasQueue.clear();
+}
+
+void Renderer::RenderUIOnly(GraphicsSubsystem* ctx, CommandEncoder* enc) {
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
+        WGPUTextureView view = GfxFactory::GetCurrentSwapchainView();
+        if (!view) return;
+        WGPURenderPassColorAttachment ca{};
+        ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+        ca.view = view;
+        ca.loadOp = WGPULoadOp_Clear;
+        ca.storeOp = WGPUStoreOp_Store;
+        ca.clearValue = { clearColor.r, clearColor.g, clearColor.b, clearColor.a };
+        WGPURenderPassDescriptor desc{};
+        desc.colorAttachmentCount = 1;
+        desc.colorAttachments = &ca;
+        WGPURenderPassEncoder pass =
+            wgpuCommandEncoderBeginRenderPass(static_cast<GPUCommandEncoder*>(enc)->encoder, &desc);
+        wgpuRenderPassEncoderEnd(pass);
+        wgpuRenderPassEncoderRelease(pass);
+        wgpuTextureViewRelease(view);
+        _renderGraph->GetPass<UIPass>()->Execute(ctx, *this, enc);
+        return;
+    }
+#endif
+    glBindFramebuffer(GL_FRAMEBUFFER, gl.finalFBO);
+    glClearColor(clearColor.r, clearColor.g, clearColor.b, clearColor.a);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    _renderGraph->GetPass<UIPass>()->Execute(ctx, *this, enc);
 }
 
 void Renderer::CheckFramebufferStatus(const std::string& prefix) {
@@ -3020,12 +3057,28 @@ void Renderer::SubmitCanvasCommand(const BatchDrawCommand& cmd) {
     _canvasQueue.push_back(cmd);
 }
 
+// Drawables on the UI layers, back to front. CanvasPass leaves these out: they
+// are screen-space and drawn after post-processing, so their colours reach the
+// screen unchanged.
+static std::vector<CanvasDrawable*> CollectUIDrawables(GraphicsSubsystem* ctx) {
+    std::vector<CanvasDrawable*> out;
+    for (auto* drawable : ctx->canvasDrawables) {
+        if (!drawable->gameObject->isActive) continue;
+        if (drawable->GetLayer() >= CanvasLayer::LAYER_UI_BACK) out.push_back(drawable);
+    }
+    std::stable_sort(out.begin(), out.end(), [](CanvasDrawable* a, CanvasDrawable* b) {
+        if (a->GetLayer() != b->GetLayer()) return a->GetLayer() < b->GetLayer();
+        return a->GetZOrder() < b->GetZOrder();
+    });
+    return out;
+}
+
 void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         // Text2DComponent text is already drained into the canvas queue by
-        // CanvasPass::FlushTextToQueue() earlier in the render graph, so the
-        // only thing left to handle here is RmlUi's queued geometry.
+        // CanvasPass::FlushTextToQueue() earlier in the render graph, which
+        // leaves the UI-layer drawables and RmlUi's queued geometry.
         auto& uiQueue = renderer.GetUIQueue();
 
         GPUCanvasPass* gpuPass = renderer.GetGPUCanvasPass();
@@ -3039,6 +3092,9 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
         // does by calling DrawGeometry() with cmd.transform directly.
         auto* br = renderer.GetBatchRenderer();
         br->StartBatch();
+        for (auto* drawable : CollectUIDrawables(ctx))
+            drawable->Draw(br);
+        br->SetBlendMode(BlendMode::Alpha);
         for (const auto& cmd : uiQueue)
             br->DrawGeometry(cmd.vertices, cmd.indices, cmd.textureID, cmd.transform);
         auto allCommands = br->DrainToCommands();
@@ -3109,6 +3165,10 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
     glm::mat4 projection = glm::ortho(0.0f, width, height, 0.0f, -1.0f, 1.0f);
 
     batchRenderer->BeginBatch(projection);
+
+    for (auto* drawable : CollectUIDrawables(ctx))
+        drawable->Draw(batchRenderer);
+    batchRenderer->SetBlendMode(BlendMode::Alpha);
 
     for (const auto& cmd : queue) {
         batchRenderer->DrawGeometry(cmd.vertices, cmd.indices, cmd.textureID, cmd.transform);

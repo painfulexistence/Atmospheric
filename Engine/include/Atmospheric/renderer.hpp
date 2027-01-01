@@ -1027,6 +1027,9 @@ public:
 
     glm::vec4 clearColor = glm::vec4(0.15f, 0.183f, 0.2f, 1.0f);
     bool wireframeEnabled = false;
+    // Off: skip the world (shadows, lighting, post-processing) and draw only the
+    // UI layers over clearColor — all a pure 2D/UI app needs.
+    bool sceneEnabled = true;
 
     // Equirectangular HDR environment map (RGBA16F, from AssetManager::LoadHDR).
     // When valid, SkyboxPass renders it as the sky (and later IBL phases source
@@ -1129,6 +1132,9 @@ private:
 
     std::unique_ptr<RenderGraph> _renderGraph;
     RenderPath _currRenderPath = RenderPath::Forward;
+
+    // One frame with sceneEnabled off: clear the window, then UIPass.
+    void RenderUIOnly(GraphicsSubsystem* ctx, CommandEncoder* enc);
 
     void CreateFBOs();
     void DestroyFBOs();

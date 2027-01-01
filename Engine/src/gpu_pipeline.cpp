@@ -116,6 +116,14 @@ GpuPipeline GpuPipelineBuilder::build() {
         blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
         blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
         break;
+    case GpuPipelineBuilder::Blend::PremultipliedAdditive:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One };
+        break;
+    case GpuPipelineBuilder::Blend::PremultipliedMultiply:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_Dst, WGPUBlendFactor_OneMinusSrcAlpha };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
+        break;
     }
 
     WGPUColorTargetState colorTarget{};

@@ -67,6 +67,10 @@ void CameraComponent::SetPerspective(float fov, float aspectRatio, float nearCli
     _projectionMatrix = glm::perspective(glm::radians(fov), aspectRatio, nearClip, farClip);
 }
 
+void CameraComponent::SetAspectRatio(float aspectRatio) {
+    SetPerspective(_fov, aspectRatio, _nearZ, _farZ);
+}
+
 void CameraComponent::SetOrthographic(float width, float height, float nearClip, float farClip) {
     _isOrthographic = true;
     _orthoWidth = width;

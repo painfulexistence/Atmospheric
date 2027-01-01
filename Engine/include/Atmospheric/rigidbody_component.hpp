@@ -59,14 +59,14 @@ public:
     // This will override the dynamics world gravity
     void SetGravity(const glm::vec3& acc);
 
-    glm::vec3 GetLinearFactor();
+    glm::vec3 GetLinearFactor() const;
     void SetLinearFactor(const glm::vec3& fac);
-    glm::vec3 GetAngularFactor();
+    glm::vec3 GetAngularFactor() const;
     void SetAngularFactor(const glm::vec3& fac);
 
-    glm::vec3 GetLinearVelocity();
+    glm::vec3 GetLinearVelocity() const;
     void SetLinearVelocity(const glm::vec3& vel);
-    glm::vec3 GetAngularVelocity();
+    glm::vec3 GetAngularVelocity() const;
     void SetAngularVelocity(const glm::vec3& vel);
 
     bool IsKinematic() const;

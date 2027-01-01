@@ -244,6 +244,7 @@ Application::Application(AppConfig config) : _config(config) {
             .floating = config.windowFloating,
             .fullscreen = config.fullscreen,
             .vsync = config.vsync,
+            .samples = config.windowSamples,
         });// Multi-window not supported now
         _window->Init();
         _window->InitImGui();
@@ -794,7 +795,7 @@ void Application::DestroyEntities() {
     _entities.clear();
 }
 
-void Application::Run() {
+void Application::Start() {
 #ifdef TRACY_ENABLE
     TracyNoop;
     tracy::InitCallstack();
@@ -820,34 +821,55 @@ void Application::Run() {
         // (GoScene still works — on native it completes synchronously and
         // re-sets this flag itself.)
         _sceneReady = true;
-        OnInit();
+    } else {
+        auto windowSize = _window->GetLogicalSize();
+        RmlUiManager::Get()->Initialize(windowSize.width, windowSize.height, _graphics->renderer.get());
+
+        _transition.Init();
+    }
+
+    OnInit();
+}
+
+void Application::Step(float dt) {
+    _window->BeginImGuiFrame();
+    RunFrame(GetWindowTime(), dt);
+    _window->EndImGuiFrame();
+    _window->SwapBuffers();
+}
+
+void Application::StartEmptyScene() {
+    mainCamera = _graphics->GetMainCamera();
+    mainLight = _graphics->GetMainLight();
+    _sceneReady = true;
+}
+
+void Application::RunFrame(float currTime, float deltaTime) {
+    FrameData currFrame = { GetClock(), currTime, deltaTime };
+#ifdef TRACY_ENABLE
+    FrameMark;
+#endif
+#if SINGLE_THREAD || (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+    // Single-threaded build or non-pthread web: update and render serially.
+    Update(currFrame);
+    Render(currFrame);
+#else
+    std::thread fork(&Application::Update, this, currFrame);
+    Render(currFrame);
+    fork.join();
+#endif
+    _clock++;
+}
+
+void Application::Run() {
+    Start();
+
+    if (_config.headless) {
         HeadlessLoop();
         return;
     }
 
-    auto windowSize = _window->GetLogicalSize();
-    RmlUiManager::Get()->Initialize(windowSize.width, windowSize.height, _graphics->renderer.get());
-
-    _transition.Init();
-
-    OnInit();
-
-    _window->MainLoop([this](float currTime, float deltaTime) {
-        FrameData currFrame = { GetClock(), currTime, deltaTime };
-#ifdef TRACY_ENABLE
-        FrameMark;
-#endif
-#if SINGLE_THREAD || (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
-        // Single-threaded build or non-pthread web: update and render serially.
-        Update(currFrame);
-        Render(currFrame);
-#else
-        std::thread fork(&Application::Update, this, currFrame);
-        Render(currFrame);
-        fork.join();
-#endif
-        _clock++;
-    });
+    _window->MainLoop([this](float currTime, float deltaTime) { RunFrame(currTime, deltaTime); });
 
 #if !(defined(__APPLE__) && TARGET_OS_IOS)
     // On iOS, MainLoop returns immediately after handing the run-loop to

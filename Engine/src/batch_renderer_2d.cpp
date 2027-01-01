@@ -240,6 +240,12 @@ void BatchRenderer2D::Flush() {
         case BlendMode::Premultiplied:
             glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             break;
+        case BlendMode::PremultipliedAdditive:
+            glBlendFunc(GL_ONE, GL_ONE);
+            break;
+        case BlendMode::PremultipliedMultiply:
+            glBlendFunc(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA);
+            break;
         default:
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             break;

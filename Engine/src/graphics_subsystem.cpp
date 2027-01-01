@@ -122,6 +122,9 @@ void GraphicsSubsystem::Init(Application* app) {
     renderer = std::make_unique<Renderer>();
     renderer->Init(width, height);
     window->AddFramebufferResizeCallback([this](int newWidth, int newHeight) {
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+        GfxFactory::ResizeSwapchain(newWidth, newHeight);
+#endif
         renderer->Resize(newWidth, newHeight);
     });
 

@@ -1,5 +1,6 @@
 #include "../lua_application.hpp"
 #include "../scriptable_component.hpp"
+#include "Atmospheric/physics_subsystem_3d.hpp"
 
 void BindWorldAPI(sol::state& lua, LuaApplication* app) {
     sol::table atmos = lua["atmos"];
@@ -77,6 +78,7 @@ void BindWorldAPI(sol::state& lua, LuaApplication* app) {
             lightProps.type = static_cast<LightType>(props.get_or("type", 1));
             lightProps.intensity = props.get_or("intensity", 1.0f);
             lightProps.castShadow = props.get_or("castShadow", false);
+            lightProps.shadowDistance = props.get_or("shadowDistance", lightProps.shadowDistance);
 
             if (auto ambient = props["ambient"]; ambient.valid()) {
                 sol::table t = ambient;
@@ -98,7 +100,7 @@ void BindWorldAPI(sol::state& lua, LuaApplication* app) {
         "addCamera",
         [](GameObject* go, sol::table props) {
             CameraProps camProps;
-            camProps.perspective.fieldOfView = glm::radians(props.get_or("fov", 60.0f));
+            camProps.perspective.fieldOfView = props.get_or("fov", 60.0f);
             camProps.perspective.aspectRatio = props.get_or("aspect", 16.0f / 9.0f);
             camProps.perspective.nearClip = props.get_or("near", 0.1f);
             camProps.perspective.farClip = props.get_or("far", 1000.0f);
@@ -110,7 +112,25 @@ void BindWorldAPI(sol::state& lua, LuaApplication* app) {
         // Rigidbody
         "addRigidbody",
         [](GameObject* go, sol::table props) {
+            // shape = "box" (size), "sphere" (radius) or "capsule" (radius, height)
+            Shape shape{};
+            const auto kind = props.get_or<std::string>("shape", "box");
+            if (kind == "sphere") {
+                shape.type = ShapeType::Sphere;
+                shape.data.sphereData.radius = props.get_or("radius", 0.5f);
+            } else if (kind == "capsule") {
+                shape.type = ShapeType::Capsule;
+                shape.data.capsuleData.radius = props.get_or("radius", 0.5f);
+                shape.data.capsuleData.height = props.get_or("height", 1.0f);
+            } else {
+                shape.type = ShapeType::Cube;
+                const sol::optional<glm::vec3> size = props["size"];
+                shape.data.cubeData.size = size.value_or(glm::vec3(1.0f));
+            }
+            auto* physics = Physics3DSubsystem::Get();
+
             RigidbodyProps rbProps;
+            rbProps.shape = physics->GetCollider(physics->CreateCollider(shape));
             rbProps.mass = props.get_or("mass", 0.0f);
             rbProps.isKinematic = props.get_or("kinematic", false);
             rbProps.useGravity = props.get_or("gravity", true);
@@ -236,7 +256,7 @@ void BindWorldAPI(sol::state& lua, LuaApplication* app) {
                     if (auto camera = comps["camera"]; camera.valid()) {
                         sol::table camData = camera;
                         CameraProps props;
-                        props.perspective.fieldOfView = glm::radians(camData.get_or("fov", 60.0f));
+                        props.perspective.fieldOfView = camData.get_or("fov", 60.0f);
                         props.perspective.nearClip = camData.get_or("near", 0.1f);
                         props.perspective.farClip = camData.get_or("far", 1000.0f);
                         go->AddCamera(props);

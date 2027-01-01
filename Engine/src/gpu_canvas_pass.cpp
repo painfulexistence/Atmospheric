@@ -202,6 +202,10 @@ GpuPipelineBuilder::Blend GPUCanvasPass::_mapBlend(BlendMode m) {
         return GpuPipelineBuilder::Blend::Screen;
     case BlendMode::Premultiplied:
         return GpuPipelineBuilder::Blend::Premultiplied;
+    case BlendMode::PremultipliedAdditive:
+        return GpuPipelineBuilder::Blend::PremultipliedAdditive;
+    case BlendMode::PremultipliedMultiply:
+        return GpuPipelineBuilder::Blend::PremultipliedMultiply;
     }
     return GpuPipelineBuilder::Blend::Alpha;
 }

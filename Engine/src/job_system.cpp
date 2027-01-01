@@ -11,6 +11,9 @@ thread_local int G_WORKER_THREAD_INDEX = -1;
 thread_local int G_WORKER_THREAD_INDEX = -1;// Still useful for the design even without Tracy
 #endif
 
+// Failed looks for a job before a worker goes to sleep.
+static constexpr int MAX_IDLE_TRIES = 256;
+
 // Tries to pop a job from the local queue or steal from another
 bool JobSystem::GetJob(Job& job, uint32_t threadIndex) {
 #ifdef TRACY_ENABLE
@@ -64,12 +67,15 @@ JobSystem::JobSystem() {
             G_WORKER_THREAD_INDEX = threadID;
             tracy::SetThreadName(fmt::format("Worker Thread {}", threadID).c_str());
 #endif
+            int idleTries = 0;
             while (!_stopped) {
 #ifdef TRACY_ENABLE
                 ZoneScopedN("JobSystem Worker Loop");// Scope for overall worker activity
 #endif
                 Job job;
                 if (GetJob(job, threadID)) {
+                    idleTries = 0;
+                    _queuedJobs.fetch_sub(1);
 #ifdef TRACY_ENABLE
                     ZoneScopedN("Execute Job");// Scope for individual job execution
 #endif
@@ -82,8 +88,15 @@ JobSystem::JobSystem() {
                         _waitCondition.notify_all();
                     }
                 } else {
-                    // No job found, yield to prevent busy-spinning
-                    std::this_thread::yield();
+                    // Jobs often come in bursts (one physics step submits several
+                    // rounds), so look again for a moment before going to sleep.
+                    if (++idleTries < MAX_IDLE_TRIES) {
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    idleTries = 0;
+                    std::unique_lock<std::mutex> lock(_workMutex);
+                    _workCondition.wait(lock, [this] { return _stopped || _queuedJobs.load() > 0; });
                 }
             }
         });
@@ -92,7 +105,11 @@ JobSystem::JobSystem() {
 }
 
 JobSystem::~JobSystem() {
-    _stopped = true;
+    {
+        std::lock_guard<std::mutex> lock(_workMutex);
+        _stopped = true;
+    }
+    _workCondition.notify_all();
     for (auto& thread : _threads) {
         if (thread.joinable()) {
             thread.join();
@@ -124,8 +141,11 @@ void JobSystem::Execute(const Job& job) {
         _threadQueues[queueIndex].push_back(job);
     }
 
-    // Notify potentially waiting worker threads?
-    // Currently workers are busy-looping/yielding, so no notification needed unless we change to condition variables
+    {
+        std::lock_guard<std::mutex> lock(_workMutex);
+        _queuedJobs.fetch_add(1);
+    }
+    _workCondition.notify_one();
 #endif
 }
 

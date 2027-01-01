@@ -125,10 +125,11 @@ fn shadowFactor(worldPos: vec3<f32>, nDotL: f32) -> f32 {
         uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
-    // Bias doubled vs the GL shader's 0.0025: the [-1,1]→[0,1] z fixup halves
-    // depth-space derivatives, so the same world-space slope needs 2x bias.
-    let bias  = max(0.004 * (1.0 - nDotL), 0.001);
     let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));
+    // As DirectionalShadowBias in pbr.frag.
+    let cosine = clamp(nDotL, 0.05, 1.0);
+    let slope  = sqrt(1.0 - cosine * cosine) / cosine;
+    let bias   = min(2.2 * texel.x * slope + 0.0002, 0.01);
     var lit = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -289,8 +290,11 @@ fn shadowFactor(worldPos: vec3<f32>, nDotL: f32) -> f32 {
         uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
-    let bias  = max(0.004 * (1.0 - nDotL), 0.001);
     let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));
+    // As DirectionalShadowBias in pbr.frag.
+    let cosine = clamp(nDotL, 0.05, 1.0);
+    let slope  = sqrt(1.0 - cosine * cosine) / cosine;
+    let bias   = min(2.2 * texel.x * slope + 0.0002, 0.01);
     var lit = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {

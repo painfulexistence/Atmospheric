@@ -43,6 +43,9 @@ public:
     // Returns nullptr if the surface isn't ready yet.
     static WGPUTextureView GetCurrentSwapchainView();
     static void PresentSwapchain();
+    // The surface keeps the size it was configured with; call when the window's
+    // framebuffer changes. No-op before the surface exists.
+    static void ResizeSwapchain(int width, int height);
 #endif
 #else
     // Native: stores sdlWindow for future Dawn surface creation.

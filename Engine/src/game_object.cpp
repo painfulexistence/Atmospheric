@@ -201,7 +201,7 @@ glm::mat4 GameObject::GetTransform() const {
     return _transform->GetWorldTransform();
 }
 
-glm::vec3 GameObject::GetVelocity() {
+glm::vec3 GameObject::GetVelocity() const {
     auto* rb = GetComponent<RigidbodyComponent>();
     if (rb == nullptr) throw std::runtime_error("RigidbodyComponent not found");
 

@@ -17,6 +17,7 @@ struct LightProps {
     glm::vec3 attenuation;
     float intensity = 1.0f;
     bool castShadow = false;
+    float shadowDistance = 200.0f;// see LightComponent
 };
 
 class LightComponent : public Component {
@@ -29,6 +30,10 @@ public:
     glm::vec3 specular;
     float intensity = 1.0f;
     bool castShadow = false;
+    // Directional lights: how far from the light's own position things cast and
+    // receive shadows, to every side. The shadow map is stretched over it, so a
+    // small scene gets much sharper shadows from a small value.
+    float shadowDistance = 200.0f;
 
     LightComponent(GameObject* gameObject, LightProps props);
 

@@ -44,6 +44,11 @@ private:
     std::condition_variable _waitCondition;
     std::mutex _waitMutex;
 
+    // Idle workers sleep here until Execute() queues a job.
+    std::condition_variable _workCondition;
+    std::mutex _workMutex;
+    std::atomic<int64_t> _queuedJobs{ 0 };
+
     std::atomic<bool> _stopped{ false };
     std::atomic<uint64_t> currentLabel{ 0 };
     std::atomic<uint64_t> finishedLabel{ 0 };

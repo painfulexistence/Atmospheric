@@ -52,6 +52,7 @@ public:
 
     ColliderID CreateCollider(const Shape& shape);
     void DestroyCollider(ColliderID col);
+    btCollisionShape* GetCollider(ColliderID col) const;// nullptr if absent; owned by this subsystem
 
     bool Raycast(const glm::vec3& from, const glm::vec3& to, RaycastHit& hit);
     void SetGravity(const glm::vec3& acc);

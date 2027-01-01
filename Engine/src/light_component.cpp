@@ -53,6 +53,7 @@ LightComponent::LightComponent(GameObject* gameObject, LightProps props) {
     intensity = props.intensity;
     attenuation = props.attenuation;
     castShadow = props.castShadow;
+    shadowDistance = props.shadowDistance;
 }
 
 std::string LightComponent::GetName() const {
@@ -89,9 +90,10 @@ glm::vec3 LightComponent::GetPosition() const {
 
 glm::mat4 LightComponent::GetProjectionMatrix(int cascadedIndex) {
     if (type == LightType::Directional) {
-        float nearZ = -200.0f, farZ = 200.0f;
-        float orthoSize = 200.0f;
-        return glm::ortho(-orthoSize, orthoSize, -orthoSize, orthoSize, nearZ, farZ);
+        // The view looks at the light's position from shadowDistance away, so the
+        // position is in the middle of the depth range, as it is of the sides.
+        const float size = shadowDistance;
+        return glm::ortho(-size, size, -size, size, 0.0f, 2.0f * size);
     } else {
         // NOTES:
         //  Here a small farZ would be used to avoid unnecessary shadow calculation of cutoff point lights
@@ -105,11 +107,11 @@ glm::mat4 LightComponent::GetViewMatrix(GLenum facing) {
     if (type == LightType::Directional) {
         // NOTES:
         //  To simulate real world lighting, directional light should be placed as far as possible,
-        //  but here the light would be placed depending on farZ to ensure the scene can completely fit itself into clip
-        //  space
-        float viewDist = 200.0f;
-        glm::vec3 center = pos;
-        return glm::lookAt(center - glm::normalize(direction) * viewDist, center, glm::vec3(0.f, 1.f, 0.f));
+        //  but here it is placed where everything within shadowDistance of its position fits into clip space.
+        const glm::vec3 forward = glm::normalize(direction);
+        // A light from straight above needs another up vector.
+        const glm::vec3 up = std::abs(forward.y) > 0.999f ? glm::vec3(0.f, 0.f, 1.f) : glm::vec3(0.f, 1.f, 0.f);
+        return glm::lookAt(pos - forward * shadowDistance, pos, up);
     } else {
         return glm::lookAt(pos, pos + Direction(facing), WorldUp(facing));
     }

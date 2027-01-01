@@ -16,7 +16,10 @@ enum class BlendMode {
     Additive,// Additive blending (SRC_ALPHA, ONE)
     Multiply,// Multiply blending (DST_COLOR, ZERO)
     Screen,// Screen blending (ONE, ONE_MINUS_SRC_COLOR)
-    Premultiplied// Premultiplied alpha (ONE, ONE_MINUS_SRC_ALPHA)
+    Premultiplied,// Premultiplied alpha (ONE, ONE_MINUS_SRC_ALPHA)
+    // Additive and Multiply for colours already multiplied by their alpha.
+    PremultipliedAdditive,// (ONE, ONE)
+    PremultipliedMultiply,// (DST_COLOR, ONE_MINUS_SRC_ALPHA)
 };
 
 struct BatchVertex {

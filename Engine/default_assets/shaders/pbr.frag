@@ -99,6 +99,11 @@ vec3 SurfaceColor(vec3 base);
 
 float ShadowBias(vec3 norm, vec3 lightDir);
 
+// The same for a directional light: as far as the surface can rise between the
+// fragment and the corner of the filter kernel, one and a half texels away.
+// shadowFactor in renderer_wgsl.hpp does the same.
+float DirectionalShadowBias(vec3 norm, vec3 lightDir);
+
 float DirectionalShadow(vec3 shadowCoords, float bias);
 
 float PointShadow(vec3 shadowCoords, float bias);
@@ -114,7 +119,7 @@ vec3 CalculateDirectionalLight(DirLight light, vec3 norm, vec3 viewDir, Surface 
 
     vec4 lightSpaceFragPos = light.ProjectionView * vec4(frag_pos, 1.0);
     vec3 lightSpaceFragCoords = lightSpaceFragPos.xyz / lightSpaceFragPos.w;
-    float shadow = float(light.cast_shadow) * DirectionalShadow(lightSpaceFragCoords * 0.5 + 0.5, ShadowBias(norm, lightDir));
+    float shadow = float(light.cast_shadow) * DirectionalShadow(lightSpaceFragCoords * 0.5 + 0.5, DirectionalShadowBias(norm, lightDir));
     vec3 radiance = light.diffuse * clamp(1.0 - shadow, 0.0, 1.0);
 
     return EvalBRDF(norm, lightDir, viewDir, surf) * radiance * clamp(dot(norm, lightDir), 0.0, 1.0);
@@ -239,6 +244,13 @@ float SurfaceMetallic() {
 
 float ShadowBias(vec3 norm, vec3 lightDir) {
     return 0.0025 * (1.0 - abs(1.0 - 2.0 * abs(dot(norm, lightDir)))); //maximize when dot(norm, lightDir) = 0.5
+}
+
+float DirectionalShadowBias(vec3 norm, vec3 lightDir) {
+    float cosine = clamp(dot(norm, lightDir), 0.05, 1.0);
+    float slope = sqrt(1.0 - cosine * cosine) / cosine;
+    float texel = 1.0 / float(textureSize(shadow_map_unit, 0).x);
+    return min(2.2 * texel * slope + 0.0002, 0.01);
 }
 
 float DirectionalShadow(vec3 shadowCoords, float bias) {

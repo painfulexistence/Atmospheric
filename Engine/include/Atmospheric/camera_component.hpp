@@ -45,6 +45,9 @@ public:
     // internally, like CameraProps::perspective::fieldOfView).
     void SetPerspective(float fov, float aspectRatio, float nearClip, float farClip);
 
+    // For a window that changed shape; the rest of the perspective stays.
+    void SetAspectRatio(float aspectRatio);
+
     void SetOrthographic(float width, float height, float nearClip, float farClip);
 
     bool IsOrthographic() const {

@@ -28,6 +28,20 @@ static glm::mat4 ConvertToGlMatrix(const btTransform& trans) {
     );
 }
 
+// Euler angles (radians) to a rotation, the way TransformComponent reads them.
+static btQuaternion ConvertToBtQuaternion(const glm::vec3& rotation) {
+    const glm::quat q(rotation);
+    return btQuaternion(q.x, q.y, q.z, q.w);
+}
+
+// How hard a body is to spin follows from its shape; (1, 1, 1) is the fallback
+// for bodies without one. Static bodies (mass 0) never turn.
+static btVector3 GetLocalInertia(const RigidbodyProps& props) {
+    btVector3 inertia(1, 1, 1);
+    if (props.shape && props.mass > 0.0f) props.shape->calculateLocalInertia(props.mass, inertia);
+    return inertia;
+}
+
 RigidbodyComponent::RigidbodyComponent(
     GameObject* gameObject, btCollisionShape* shape, float mass, glm::vec3 linearFactor, glm::vec3 angularFactor
 ) {
@@ -37,7 +51,7 @@ RigidbodyComponent::RigidbodyComponent(
     btTransform t;
     t.setIdentity();
     t.setOrigin(btVector3(position.x, position.y, position.z));
-    t.setRotation(btQuaternion(rotation.x, rotation.y, rotation.z, 1.0f));
+    t.setRotation(ConvertToBtQuaternion(rotation));
 
     _motionState = std::make_unique<btDefaultMotionState>(t);
     _rigidbody =
@@ -59,16 +73,15 @@ RigidbodyComponent::RigidbodyComponent(GameObject* gameObject, const RigidbodyPr
     btTransform t;
     t.setIdentity();
     t.setOrigin(btVector3(position.x, position.y, position.z));
-    t.setRotation(btQuaternion(rotation.x, rotation.y, rotation.z, 1.0f));
+    t.setRotation(ConvertToBtQuaternion(rotation));
 
     _motionState = std::make_unique<btDefaultMotionState>(t);
     _rigidbody = std::make_unique<btRigidBody>(
-        static_cast<btScalar>(props.mass), _motionState.get(), props.shape, btVector3(1, 1, 1)
+        static_cast<btScalar>(props.mass), _motionState.get(), props.shape, GetLocalInertia(props)
     );
     _rigidbody->setLinearFactor(btVector3(props.linearFactor.x, props.linearFactor.y, props.linearFactor.z));
     _rigidbody->setAngularFactor(btVector3(props.angularFactor.x, props.angularFactor.y, props.angularFactor.z));
     if (!props.useGravity) {
-        _rigidbody->setMassProps(props.mass, btVector3(0, 0, 0));
         _rigidbody->setGravity(btVector3(0, 0, 0));
         _rigidbody->setFlags(_rigidbody->getFlags() | BT_DISABLE_WORLD_GRAVITY);
     }
@@ -125,7 +138,7 @@ void RigidbodyComponent::SetWorldTransform(const glm::vec3& position, const glm:
     btTransform t;
     t.setIdentity();
     t.setOrigin(btVector3(position.x, position.y, position.z));
-    t.setRotation(btQuaternion(rotation.x, rotation.y, rotation.z, 1.0f));
+    t.setRotation(ConvertToBtQuaternion(rotation));
     _rigidbody->setWorldTransform(t);
     _rigidbody->getMotionState()->setWorldTransform(t);
 }
@@ -169,7 +182,7 @@ void RigidbodyComponent::SetGravity(const glm::vec3& acc) {
     _rigidbody->setGravity(btVector3(acc.x, acc.y, acc.z));
 }
 
-glm::vec3 RigidbodyComponent::GetLinearFactor() {
+glm::vec3 RigidbodyComponent::GetLinearFactor() const {
     btVector3 fac = _rigidbody->getLinearFactor();
     return glm::vec3(fac.x(), fac.y(), fac.z());
 }
@@ -178,7 +191,7 @@ void RigidbodyComponent::SetLinearFactor(const glm::vec3& fac) {
     _rigidbody->setLinearFactor(btVector3(fac.x, fac.y, fac.z));
 }
 
-glm::vec3 RigidbodyComponent::GetLinearVelocity() {
+glm::vec3 RigidbodyComponent::GetLinearVelocity() const {
     btVector3 vel = _rigidbody->getLinearVelocity();
     return glm::vec3(vel.x(), vel.y(), vel.z());
 }
@@ -188,7 +201,7 @@ void RigidbodyComponent::SetLinearVelocity(const glm::vec3& vel) {
     _rigidbody->setLinearVelocity(btVector3(vel.x, vel.y, vel.z));
 }
 
-glm::vec3 RigidbodyComponent::GetAngularFactor() {
+glm::vec3 RigidbodyComponent::GetAngularFactor() const {
     btVector3 fac = _rigidbody->getAngularFactor();
     return glm::vec3(fac.x(), fac.y(), fac.z());
 }
@@ -197,7 +210,7 @@ void RigidbodyComponent::SetAngularFactor(const glm::vec3& fac) {
     _rigidbody->setAngularFactor(btVector3(fac.x, fac.y, fac.z));
 }
 
-glm::vec3 RigidbodyComponent::GetAngularVelocity() {
+glm::vec3 RigidbodyComponent::GetAngularVelocity() const {
     btVector3 vel = _rigidbody->getAngularVelocity();
     return glm::vec3(vel.x(), vel.y(), vel.z());
 }

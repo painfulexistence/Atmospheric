@@ -153,15 +153,7 @@ void GfxFactory::Init() {
     // ── Configure surface ─────────────────────────────────────────────────────
     auto [w, h] = Window::Get()->GetPhysicalSize();
     _swapchainFormat = WGPUTextureFormat_BGRA8Unorm;
-    WGPUSurfaceConfiguration cfg{};
-    cfg.device = device;
-    cfg.format = _swapchainFormat;
-    cfg.usage = WGPUTextureUsage_RenderAttachment;
-    cfg.width = static_cast<uint32_t>(w);
-    cfg.height = static_cast<uint32_t>(h);
-    cfg.presentMode = WGPUPresentMode_Fifo;
-    cfg.alphaMode = WGPUCompositeAlphaMode_Opaque;
-    wgpuSurfaceConfigure(_surface, &cfg);
+    ResizeSwapchain(w, h);
 
     ConsoleSubsystem::Get()->Info("[GfxFactory] WebGPU initialized successfully.");
     return;
@@ -178,6 +170,19 @@ WGPUTextureView GfxFactory::GetCurrentSwapchainView() {
     WGPUTextureView view = wgpuTextureCreateView(st.texture, nullptr);
     wgpuTextureRelease(st.texture);
     return view;
+}
+
+void GfxFactory::ResizeSwapchain(int width, int height) {
+    if (!_surface || width <= 0 || height <= 0) return;
+    WGPUSurfaceConfiguration cfg{};
+    cfg.device = _wgpuDevice;
+    cfg.format = _swapchainFormat;
+    cfg.usage = WGPUTextureUsage_RenderAttachment;
+    cfg.width = static_cast<uint32_t>(width);
+    cfg.height = static_cast<uint32_t>(height);
+    cfg.presentMode = WGPUPresentMode_Fifo;
+    cfg.alphaMode = WGPUCompositeAlphaMode_Opaque;
+    wgpuSurfaceConfigure(_surface, &cfg);
 }
 
 void GfxFactory::PresentSwapchain() {

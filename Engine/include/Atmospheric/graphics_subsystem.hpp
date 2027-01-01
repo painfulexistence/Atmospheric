@@ -92,8 +92,12 @@ public:
         debugLines.push_back(to);
     }
 
+    // The first camera the game added. The default one registers itself before
+    // any other, and only stands in while there is none; the same goes for lights.
     CameraComponent* GetMainCamera() const {
-        return cameras.size() > 0 ? cameras[0] : defaultCamera;
+        for (auto* camera : cameras)
+            if (camera != defaultCamera) return camera;
+        return defaultCamera;
     }
 
     // Eye position of the view currently being rendered: the mirrored camera
@@ -104,7 +108,9 @@ public:
     glm::vec3 GetActiveEyePosition() const;
 
     LightComponent* GetMainLight() const {
-        return directionalLights.size() > 0 ? directionalLights[0] : defaultLight;
+        for (auto* light : directionalLights)
+            if (light != defaultLight) return light;
+        return defaultLight;
     }
 
     SunComponent* GetMainSun() const {
