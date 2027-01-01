@@ -1,6 +1,6 @@
 # Examples are ordered as living documentation: a progressive tour of engine
-# features — 2D first, then 3D, then networking, with the Lua scripting
-# frontend last. (Getting-started / minimal 2D sprite lives in the separate
+# features — 2D first, then 3D, then networking, with the scripting
+# frontends last. (Getting-started / minimal 2D sprite lives in the separate
 # Atmospheric-Starter repo.)
 
 # ── 2D ───────────────────────────────────────────────────────────────────────
@@ -37,5 +37,7 @@ add_subdirectory(Deathmatch)
 
 # ── Scripting ────────────────────────────────────────────────────────────────
 add_subdirectory(LuaScripting)       # Löve2D-style Lua scripting frontend
+# JavaScript/ is a Vite project on Engine/frontends/js (scripts/buildJs.sh): 3D
+# world, physics and sound under a PixiJS-style stage.
 
 #add_subdirectory(MazeFPS)

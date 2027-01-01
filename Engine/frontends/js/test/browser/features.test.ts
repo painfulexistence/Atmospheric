@@ -1,0 +1,278 @@
+import type { Page } from 'playwright';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type * as Atmos from '../../src/index.js';
+import { Harness, hasBuild, setups } from './harness.js';
+
+declare const app: Atmos.Application;
+declare const PIXI: typeof Atmos;
+
+for (const { backend, isolated, build } of setups) {
+    describe.skipIf(!hasBuild(build))(`${build}: beyond a still picture`, () => {
+        let harness: Harness;
+        let page: Page;
+        let problems: string[];
+        let loaded: string[];
+
+        beforeAll(async () => {
+            harness = await Harness.start({ backend, isolated });
+            ({ page, problems } = await harness.open({ lib: 'atmos', preference: backend }));
+            loaded = await page.evaluate(() => performance.getEntriesByType('resource').map((entry) => entry.name));
+        });
+        afterAll(() => harness?.stop());
+
+        const pixel = async (x: number, y: number): Promise<number[]> => {
+            const { data, width } = await harness.shoot(page);
+            return [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + 3)];
+        };
+        const clear = (): Promise<void> => page.evaluate(() => void app.stage.removeChildren());
+
+        it('loads the build that fits the page', async () => {
+            // Workers load the same script again.
+            const scripts = loaded.filter((name) => name.endsWith('/atmos.js'));
+            expect([...new Set(scripts.map((name) => name.split('/').at(-2)))]).toEqual([build]);
+            expect(await page.evaluate(() => app.renderer.name)).toBe(backend);
+        });
+
+        it('sends pointer events to what is under the pointer', async () => {
+            await page.evaluate(() => {
+                const log: string[] = ((window as never as { log: string[] }).log = []);
+                const group = new PIXI.Container();
+                group.eventMode = 'static';
+                group.on('pointerdown', () => log.push('group down'));
+                const back = new PIXI.Graphics().rect(0, 0, 200, 200).fill(0x333333);
+                back.eventMode = 'static';
+                back.on('pointertap', () => log.push('back tap'));
+                const front = new PIXI.Graphics().circle(0, 0, 40).fill(0xffffff);
+                front.position.set(100, 100);
+                front.eventMode = 'static';
+                front.cursor = 'pointer';
+                front.on('pointerover', () => log.push('over'));
+                front.on('pointerout', () => log.push('out'));
+                front.on('pointertap', (event) => {
+                    const at = event.getLocalPosition(front);
+                    log.push(`front tap ${Math.round(at.x)},${Math.round(at.y)}`);
+                });
+                group.addChild(back, front);
+                app.stage.addChild(group);
+                app.render();
+            });
+            await page.mouse.move(110, 90);
+            expect(await page.evaluate(() => app.canvas.style.cursor)).toBe('pointer');
+            await page.mouse.click(110, 90);
+            await page.mouse.click(20, 20);
+            expect(await page.evaluate(() => (window as never as { log: string[] }).log)).toEqual([
+                'over',
+                'group down',
+                'front tap 10,-10',
+                'out',
+                'group down',
+                'back tap',
+            ]);
+            await clear();
+        });
+
+        it('draws changes to textures, drawings and words', async () => {
+            await page.evaluate(() => {
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 20;
+                const context = canvas.getContext('2d')!;
+                context.fillStyle = '#ff0000';
+                context.fillRect(0, 0, 20, 20);
+                const texture = PIXI.Texture.from(canvas);
+                const sprite = new PIXI.Sprite(texture);
+                const drawing = new PIXI.Graphics().rect(40, 0, 20, 20).fill(0xff0000);
+                app.stage.addChild(sprite, drawing);
+                app.render();
+                context.fillStyle = '#00ff00';
+                context.fillRect(0, 0, 20, 20);
+                texture.source.update();
+                drawing.clear().rect(40, 0, 20, 20).fill(0x0000ff);
+                app.render();
+            });
+            expect(await pixel(10, 10)).toEqual([0, 255, 0]);
+            expect(await pixel(50, 10)).toEqual([0, 0, 255]);
+            await clear();
+        });
+
+        it('keeps the stage in points when the resolution and the size change', async () => {
+            const sizes = await page.evaluate(() => {
+                app.renderer.resize(300, 200, 2);
+                app.stage.addChild(new PIXI.Graphics().rect(280, 180, 20, 20).fill(0xff00ff));
+                app.render();
+                const { canvas, screen } = app;
+                return [canvas.width, canvas.height, canvas.style.width, canvas.style.height, screen.width, screen.height];
+            });
+            expect(sizes).toEqual([600, 400, '300px', '200px', 300, 200]);
+            expect(await pixel(290, 190)).toEqual([255, 0, 255]);
+            await page.evaluate(() => app.renderer.resize(480, 320, 1));
+            await clear();
+        });
+
+        it('moves a 3D world with physics behind the stage', async () => {
+            const result = await page.evaluate(() => {
+                const { world } = app;
+                const camera = world.spawn({ position: [0, 2, 8] }).addCamera({ fov: 60, lookAt: [0, 1, 0] });
+                (window as never as { camera: Atmos.Entity }).camera = camera;
+                world.spawn({ name: 'light' }).addLight({ type: 'directional', direction: [-0.4, -1, -0.6], ambient: 0x666666, intensity: 2 });
+                const red = world.createMaterial({ color: 0xff2020 });
+                const floor = world
+                    .spawn({ name: 'floor', position: [0, -0.5, 0], scale: [10, 1, 10] })
+                    .addMesh(world.createBox())
+                    .addRigidbody({ mass: 0, size: [10, 1, 10] });
+                const ball = world
+                    .spawn({ name: 'ball', position: [0, 4, 0] })
+                    .addMesh(world.createSphere(1), red)
+                    .addRigidbody({ shape: 'sphere', radius: 1, mass: 1 });
+                const hits: string[] = [];
+                ball.onCollide((other) => hits.push(other.name));
+                for (let i = 0; i < 180; i++) {
+                    app.renderer._pendingTime = 1 / 60;
+                    app.render();
+                }
+                const on = world.toStage(ball.position)!;
+                const picked = world.pick(on);
+                const below = world.raycast([3, 5, 0], [3, -5, 0]);
+                app.stage.addChild(new PIXI.Graphics().rect(0, 0, 30, 30).fill(0x00ff00));
+                app.render();
+                return {
+                    ball: ball.position,
+                    hits: [...new Set(hits)],
+                    on: [on.x, on.y],
+                    picked: picked?.entity?.name,
+                    below: [below?.entity === floor, below?.distance],
+                };
+            });
+            expect(result.ball[1]).toBeCloseTo(1, 1);
+            expect(result.hits).toEqual(['floor']);
+            expect(result.picked).toBe('ball');
+            expect(result.below[0]).toBe(true);
+            expect(result.below[1]).toBeCloseTo(5, 1);
+            const [r, g, b] = await pixel(Math.round(result.on[0]!), Math.round(result.on[1]!));
+            expect(r).toBeGreaterThan(90);
+            expect(r).toBeGreaterThan(2 * Math.max(g!, b!));
+            expect(await pixel(15, 15), 'the stage is not touched by light or tone mapping').toEqual([0, 255, 0]);
+        });
+
+        it('loads spritesheets, models and their files', async () => {
+            await page.evaluate(async () => {
+                const folder = '/test/browser/assets/';
+                const sheet = await PIXI.Assets.load(`${folder}sheet.json`);
+                app.stage.addChild(
+                    new PIXI.Sprite({ texture: sheet.textures.green, x: 10, y: 10 }),
+                    new PIXI.Sprite({ texture: PIXI.Texture.from('red'), x: 40, y: 10 }),
+                    new PIXI.Graphics().rect(70, 10, 16, 16).fill('rebeccapurple'),
+                    new PIXI.Graphics().rect(100, 10, 16, 16).fill('hsl(120, 100%, 50%)'),
+                );
+                const { world } = app;
+                (window as never as { camera: Atmos.Entity }).camera.destroy();
+                const model = await world.loadGLTF(`${folder}quad.gltf`);
+                world.spawn({ name: 'model', position: [50, 0, 0] }).addMesh(model);
+                world.spawn({ name: 'model camera', position: [50, 0, 3] }).addCamera({ lookAt: [50, 0, 0] });
+                app.render();
+            });
+            expect(await pixel(15, 15)).toEqual([0, 255, 0]);
+            expect(await pixel(45, 15)).toEqual([255, 0, 0]);
+            expect(await pixel(75, 15)).toEqual([0x66, 0x33, 0x99]);
+            expect(await pixel(105, 15)).toEqual([0, 255, 0]);
+            const { width, height } = await page.evaluate(() => ({ width: app.screen.width, height: app.screen.height }));
+            const [left, right] = [await pixel(width / 2 - 40, height / 2), await pixel(width / 2 + 40, height / 2)];
+            expect(left[0]).toBeGreaterThan(left[1]! + 50);
+            expect(right[1]).toBeGreaterThan(right[0]! + 50);
+            await clear();
+        });
+
+        it('forgets what is destroyed', async () => {
+            const result = await page.evaluate(() => {
+                const parent = app.world.spawn({ name: 'parent' });
+                const child = app.world.spawn({ name: 'child', position: [1, 2, 3], parent });
+                parent.position = [10, 0, 0];
+                const at = child.worldPosition;
+                parent.destroy();
+                app.render();
+                return { at, gone: [parent.destroyed, child.destroyed] };
+            });
+            expect(result).toEqual({ at: [11, 2, 3], gone: [true, true] });
+            await clear();
+        });
+
+        it('knows which keys are held, and leaves typing alone', async () => {
+            const held = (): Promise<boolean> =>
+                page.evaluate(() => {
+                    app.render();
+                    return app.input.isKeyDown('KeyD');
+                });
+            await page.keyboard.down('d');
+            expect(await held()).toBe(true);
+            await page.keyboard.up('d');
+            expect(await held()).toBe(false);
+            await page.evaluate(() => {
+                const field = document.createElement('input');
+                document.body.append(field);
+                field.focus();
+            });
+            await page.keyboard.type('bad');
+            await page.keyboard.press('Backspace');
+            await page.keyboard.down('d');
+            expect(await held()).toBe(false);
+            await page.keyboard.up('d');
+            expect(await page.evaluate(() => document.querySelector('input')!.value)).toBe('bad');
+        });
+
+        it('plays a sound', async () => {
+            const result = await page.evaluate(async () => {
+                // Half a second of silence, as a WAV.
+                const data = new DataView(new ArrayBuffer(44 + 22050));
+                const words = (at: number, text: string): void =>
+                    [...text].forEach((c, i) => data.setUint8(at + i, c.charCodeAt(0)));
+                words(0, 'RIFF');
+                data.setUint32(4, 36 + 22050, true);
+                words(8, 'WAVEfmt ');
+                data.setUint32(16, 16, true);
+                data.setUint16(20, 1, true);
+                data.setUint16(22, 1, true);
+                data.setUint32(24, 22050, true);
+                data.setUint32(28, 44100, true);
+                data.setUint16(32, 2, true);
+                data.setUint16(34, 16, true);
+                words(36, 'data');
+                data.setUint32(40, 22050, true);
+                const sound = await app.audio.loadSound(URL.createObjectURL(new Blob([data], { type: 'audio/wav' })));
+                sound.play({ volume: 0.5 });
+                const playing = sound.playing;
+                sound.stop();
+                return [playing, sound.playing];
+            });
+            expect(result).toEqual([true, false]);
+        });
+
+        it('runs on its ticker and can be thrown away and made again', async () => {
+            const result = await page.evaluate(async () => {
+                let frames = 0;
+                // However long a frame takes without a graphics card.
+                await new Promise<void>((done) => {
+                    app.ticker.add(() => ++frames === 4 && done());
+                    app.start();
+                });
+                app.destroy(true, true);
+                const left = document.querySelectorAll('canvas').length;
+                const again = new PIXI.Application();
+                await again.init({
+                    width: 100,
+                    height: 100,
+                    background: 0x123456,
+                    autoStart: false,
+                    preference: app.renderer.name,
+                    engineUrl: '/engine/',
+                });
+                document.body.prepend(again.canvas);
+                again.render();
+                return { frames, left };
+            });
+            expect(result.frames).toBeGreaterThanOrEqual(4);
+            expect(result.left).toBe(0);
+            expect(await pixel(50, 50)).toEqual([0x12, 0x34, 0x56]);
+        });
+
+        it('had nothing to complain about', () => expect(problems).toEqual([]));
+    });
+}

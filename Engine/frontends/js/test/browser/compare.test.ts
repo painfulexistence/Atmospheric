@@ -1,0 +1,40 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { PNG } from 'pngjs';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Harness, compare, hasBuild, setups } from './harness.js';
+
+const names = ['sprites', 'tiles', 'shapes', 'fills', 'text', 'masks', 'blending', 'order'];
+const out = 'test/browser/out';
+
+
+for (const { backend, isolated, build } of setups) {
+    describe.skipIf(!hasBuild(build))(`${build}: the same picture as PixiJS`, () => {
+        let harness: Harness;
+        beforeAll(async () => {
+            mkdirSync(out, { recursive: true });
+            harness = await Harness.start({ backend, isolated });
+        });
+        afterAll(() => harness?.stop());
+
+        it.each(names)('%s', async (scene) => {
+            // The engine does not smooth the edges of the stage on WebGPU.
+            const antialias = backend === 'webgpu' ? 'off' : 'on';
+            // PixiJS draws with WebGL in both: it is the reference, not what is tested.
+            const draw = async (lib: string, preference: string): Promise<PNG> => {
+                const { page, problems } = await harness.open({ lib, scene, preference, antialias });
+                const picture = await harness.shoot(page);
+                expect(problems).toEqual([]);
+                await page.close();
+                return picture;
+            };
+            const theirs = await draw('pixi', 'webgl');
+            const ours = await draw('atmos', backend);
+            const { share, solid, image } = compare(theirs, ours);
+            for (const [name, picture] of Object.entries({ theirs, ours, diff: image })) {
+                writeFileSync(`${out}/${build}-${scene}-${name}.png`, PNG.sync.write(picture));
+            }
+            expect(solid, 'pixels inside shapes').toBeLessThan(0.0005);
+            expect(share, 'pixels in all').toBeLessThan(0.01);
+        });
+    });
+}

@@ -1,0 +1,124 @@
+# @atmospheric/js
+
+The engine as a JavaScript library. The 2D side has the API of [PixiJS 8](https://pixijs.com): `Application`,
+`Container`, `Sprite`, `Graphics`, `Text`, `Assets`, `Ticker`, pointer events. What PixiJS does not have comes
+on top: a 3D world behind the stage, physics, sound and keyboard input.
+
+It is to JavaScript what `frontends/lua` is to Lua: a layer that hands the engine's own objects to the language. The
+browser runs your code; the engine, compiled to WebAssembly, does the drawing, the physics and the sound.
+
+```js
+import { Application, Assets, Sprite } from '@atmospheric/js';
+
+const app = new Application();
+await app.init({ resizeTo: window });
+document.body.append(app.canvas);
+
+// As in PixiJS …
+const bunny = new Sprite({ texture: await Assets.load('bunny.png'), anchor: 0.5, x: 100, y: 100 });
+app.stage.addChild(bunny);
+
+// … and a world behind it.
+const { world } = app;
+world.spawn({ position: [0, 2, 6] }).addCamera({ lookAt: [0, 0, 0] });
+world.spawn().addLight({ type: 'directional', direction: [-1, -2, -1], intensity: 2 });
+const crate = world.spawn({ position: [0, 3, 0] }).addMesh(world.createBox()).addRigidbody({ mass: 1 });
+
+app.ticker.add(() => {
+    bunny.rotation += 0.01;
+    if (app.input.isKeyPressed('Space')) crate.velocity = [0, 5, 0];
+});
+```
+
+`Examples/JavaScript` is a small game made with it.
+
+## Building
+
+```bash
+./scripts/buildJs.sh
+```
+
+With an emsdk active, this compiles the four engine modules into `engine/` and the TypeScript into `dist/`; the folder
+is then a complete npm package. `./scripts/buildJs.sh webgl webgl-threads` builds only those.
+
+## With Vite
+
+```js
+import { atmospheric } from '@atmospheric/js/vite';
+
+export default { plugins: [atmospheric()] };
+```
+
+The plugin serves the engine modules, copies them into the production build and sends the headers for threads from the
+development server.
+
+`atmospheric({ aliasPixi: true })` runs a game that was written for PixiJS: every `import … from 'pixi.js'`, in the
+game and in the libraries it uses, then means this package. No source file has to change.
+
+Without Vite, put `engine/` somewhere on the site and say where: `app.init({ engineUrl: '/engine/' })`.
+
+## Threads
+
+The engine runs on several threads, as it does natively. Browsers allow that only on pages sent with these headers:
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+On a page without them, `init` loads a module that does the same work on one thread. Nothing else differs, so a game
+also runs on hosts that cannot set headers.
+
+## WebGL and WebGPU
+
+`app.init({ preference: 'webgpu' })` uses WebGPU where the browser has it; otherwise WebGL 2 is used.
+
+## What PixiJS does not have
+
+| | |
+| --- | --- |
+| `app.world` | `spawn`, `createBox`, `createSphere`, `createPlane`, `createCapsule`, `createMaterial`, `loadGLTF`, `setSky`, `setPostProcess`, `setGravity` |
+| from the stage to the world and back | `world.pick(event.global)`, `world.pointAt(point, distance)`, `world.toStage(position)`, `world.raycast(from, to)` |
+| an entity | `position`, `rotation`, `scale`, `velocity`, `parent`, `addMesh`, `addLight`, `addCamera`, `addRigidbody`, `onCollide`, `lookAt`, `destroy` |
+| `app.audio` | `loadSound`, `loadMusic`, `stopAll`; sounds with a pitch that varies, music that fades out |
+| `app.input` | `isKeyDown`, `isKeyPressed`, `isKeyReleased`, `axis`, with the names of `KeyboardEvent.code` |
+
+The world is y up, in metres; the camera looks along −z; angles are in radians, a camera's `fov` in degrees.
+
+## What is missing from PixiJS
+
+These warn in the console once, throw an error that says so, or are not exported at all:
+
+- **Filters and your own shaders.** `filters` is accepted and ignored. The world has `setPostProcess`.
+- **Masks by alpha.** A sprite as a mask cuts out its rectangle, a `Graphics` its exact shape.
+- **Drawing into textures**: `RenderTexture`, `renderer.generateTexture`. (`cacheAsTexture` is accepted and changes nothing.)
+- **Blend modes** other than `normal`, `add`, `multiply`, `screen` and `none`.
+- **Styles for tags** in a text.
+- **`antialias` with WebGPU**: the edges of shapes on the stage stay hard.
+
+One page can run one application per loaded module; `destroy` it before you start the next.
+
+## Tests
+
+```bash
+npm test
+```
+
+compares maths, containers, drawings, ticker and spritesheets with PixiJS, in Node.
+
+```bash
+npm run test:browser
+```
+
+needs the modules and a Chromium (`npx playwright install chromium`, or `CHROMIUM_PATH`). It draws the same scenes with
+PixiJS and with every module that is there and compares the pictures, then tries pointer, keys, physics, sound,
+resizing and the Vite plugin. The pictures are left in `test/browser/out/`.
+
+## Inside
+
+| | |
+| --- | --- |
+| `bindings/` | The engine's classes for JavaScript (embind), file by file like `frontends/lua/bindings` |
+| `js_application.*` | An `Application` that the browser's loop drives |
+| `stage_drawable.*`, `clip.*` | Draw the stage. Every frame `src/renderer/DisplayList.ts` writes it as one block of numbers, so that not every sprite is a call into WebAssembly |
+| `src/` | The TypeScript side |

@@ -71,6 +71,12 @@ We support building WebAssembly targets for browser deployment.
    ```
    At runtime, `GfxFactory` will detect browser support. If `navigator.gpu` is available, it initializes the WebGPU pipeline; otherwise, it automatically falls back to WebGL 2.0.
 
+### JavaScript
+The engine is also a JavaScript library with the API of PixiJS 8, plus the 3D world, physics, sound and input:
+```bash
+./scripts/buildJs.sh
+```
+See [`Engine/frontends/js`](Engine/frontends/js/README.md) and the example in [`Examples/JavaScript`](Examples/JavaScript).
 
 ----
 
