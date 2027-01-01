@@ -16,6 +16,7 @@
 #include "renderer.hpp"
 #include "sprite_component.hpp"
 #include "stb_image.h"
+#include <algorithm>
 #include <fstream>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
