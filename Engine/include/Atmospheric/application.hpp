@@ -45,7 +45,10 @@ struct AppConfig {
     bool windowFloating = false;
     bool fullscreen = false;
     bool vsync = true;
+    int windowSamples = 4;// MSAA of the window itself (UI edges); 0 = off. OpenGL only.
     bool enableAudio = true;
+    bool enableImGui = true;// the editor of debug builds needs it
+    bool enableRmlUi = true;
     bool enableGraphics3D = true;
     bool enablePhysics3D = true;
     float fixedTimeStep = FIXED_TIME_STEP;
@@ -76,6 +79,9 @@ struct AutoCaptureConfig {
     Mode mode = Mode::Video;
     float warmup = 3.0f;
     float duration = 10.0f;
+    // Above 0, every frame is this many seconds after the one before it, however long
+    // it took, and is updated and then drawn: the same run gives the same pictures.
+    float timestep = 0.0f;
     std::string outputPath = "output/capture.mp4";
 };
 
@@ -91,7 +97,16 @@ public:
     explicit Application(AppConfig config = {});
     virtual ~Application();
 
+    // Runs the app until it quits: Start(), then the window's own main loop.
     void Run();
+
+    // Run() in two halves, for a host that owns the loop (the JavaScript
+    // frontend steps the engine from the page's requestAnimationFrame).
+    void Start();// initialise every subsystem, then OnInit()
+    // Updates, renders and presents one frame. When the host knows that the picture
+    // would be the same, it can leave out the drawing, and what is shown stays.
+    void Step(float dt, bool isDrawn = true);
+
     void DestroyEntities();
 
     virtual void OnInit() {
@@ -222,6 +237,9 @@ protected:
 
     void Quit();
 
+    // For apps that build their world in code: start updating without a scene
+    // file (GoScene and LoadEditorScene do this once their scene is loaded).
+    void StartEmptyScene();
 
     float GetWindowTime();
     void SetWindowTime(float time);
@@ -274,7 +292,8 @@ private:
     std::string _lastLoadedScene;
     bool _sceneReady = false;
     // Sole owner of all game objects; observers hold raw GameObject*.
-    std::vector<std::unique_ptr<GameObject>> _entities;
+    std::vector<std::unique_ptr<GameObject>> _entities;// oldest first
+    void EraseGameObjects(GameObject* top);// and all below it
     EntityID _nextEntityID = 0;
     GameObject* _defaultGameObject = nullptr;
 
@@ -285,6 +304,9 @@ private:
     EditorLayer* _editorLayer = nullptr;
 #endif
 
+    void RunFrame(float currTime, float deltaTime);
+    // Hands over to Render() what Update() has changed, while neither is running.
+    void Publish();
     void Update(const FrameData& frame);
     void Render(
         const FrameData& frame

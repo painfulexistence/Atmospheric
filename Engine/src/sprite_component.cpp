@@ -49,7 +49,7 @@ void SpriteComponent::OnDetach() {
 
 void SpriteComponent::Draw(BatchRenderer2D* renderer) {
     // Use world transform to support hierarchy
-    glm::mat4 worldTransform = gameObject->GetTransform();
+    glm::mat4 worldTransform = gameObject->GetShownTransform();
 
     // Calculate pivot offset in local space (unscaled)
     glm::vec2 pivotOffset = (glm::vec2(0.5f, 0.5f) - _pivot) * _size;

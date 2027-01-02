@@ -139,7 +139,7 @@ void AnimationSubsystem::Process(float dt) {
     _iterating = true;
     for (AnimatorComponent* player : _players) {
         if (!player || !player->enabled || !player->_state.playing) continue;
-        if (player->gameObject && !player->gameObject->isActive) continue;
+        if (player->gameObject && !player->gameObject->IsActive()) continue;
 
         const float scaled = dt * _timeScale * GetGroupTimeScale(player->_state.group);
         player->Advance(scaled);

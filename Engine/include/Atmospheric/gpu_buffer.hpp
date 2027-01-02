@@ -31,6 +31,9 @@ public:
     void UploadInstances(const void* instanceData, size_t instanceCount, size_t instanceSize) override;
     void Draw(CommandEncoder* enc = nullptr, PrimitiveTopology topology = PrimitiveTopology::Triangles) const override;
 
+    // Draws the geometry with instance data from elsewhere, bound at slot 1.
+    void DrawWith(WGPUBuffer instances, uint32_t first, uint32_t count, CommandEncoder* enc) const;
+
     bool IsInitialized() const override {
         return _initialized;
     }

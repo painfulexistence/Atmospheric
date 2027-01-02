@@ -81,6 +81,12 @@ if(NOT lua_src_POPULATED)
     FetchContent_Populate(lua_src)
 endif()
 
+# Web builds use WASM threads, and a browser only allows those on a page served
+# with the COOP/COEP headers. OFF builds the same engine without them (jobs run
+# inline, see JobSystem), which loads on any page. The JavaScript frontend
+# (frontends/js) ships both and picks one when it starts.
+option(AE_WEB_THREADS "Use WASM threads on Emscripten builds (the page then needs COOP/COEP headers)" ON)
+
 # Lua's repo has all .c files in the root (no src/ subdir).
 # Exclude the standalone interpreter (lua.c) and compiler (luac.c).
 file(GLOB LUA_CORE_SOURCES "${lua_src_SOURCE_DIR}/*.c")
@@ -103,7 +109,7 @@ if(MSVC)
 else()
     target_compile_options(lua_static PRIVATE -w)
 endif()
-if(EMSCRIPTEN)
+if(EMSCRIPTEN AND AE_WEB_THREADS)
     target_compile_options(lua_static PRIVATE -pthread)
 endif()
 
@@ -169,6 +175,9 @@ set(SOURCES
     src/console_subsystem.cpp
     src/game_object.cpp
     src/transform_component.cpp
+    src/transforms.cpp
+    src/render_list.cpp
+    src/instance_buffer.cpp
     src/rigidbody_component.cpp
     src/light_component.cpp
     src/camera_component.cpp
@@ -221,7 +230,11 @@ set(SOURCES
     src/rmlui_system.cpp
     src/rmlui_manager.cpp
     src/ui_page_component.cpp
+    src/batch_geometry.cpp
     src/batch_renderer_2d.cpp
+    src/canvas_shader.cpp
+    src/scene_2d.cpp
+    src/scene_2d_draw.cpp
     src/physics_subsystem_2d.cpp
     src/rigidbody_2d_component.cpp
     src/mesh_builder.cpp
@@ -376,6 +389,8 @@ if(AE_USE_BASIS_UNIVERSAL)
                     -B "${_BASISU_HOST_DIR}"
                     -S "${basis_universal_SOURCE_DIR}"
                     -DCMAKE_BUILD_TYPE=Release
+                    # It asks for a CMake older than CMake 4 agrees to imitate.
+                    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
                 COMMAND "${CMAKE_COMMAND}"
                     --build "${_BASISU_HOST_DIR}" --target basisu --parallel
                 COMMENT "Building basisu host encoder"
@@ -530,7 +545,7 @@ if(AE_USE_TINYUSDZ)
     # image-loader.cc.o …"). TinyUSDZ's FetchContent targets don't inherit our
     # -pthread, so force it onto them — exactly as lua_static does above. (Tydra
     # is compiled into tinyusdz_static, so this one target covers image-loader.cc.)
-    if(EMSCRIPTEN)
+    if(EMSCRIPTEN AND AE_WEB_THREADS)
         target_compile_options(tinyusdz_static PRIVATE -pthread)
     endif()
     target_link_libraries(AtmosphericEngine PUBLIC tinyusdz::tinyusdz_static)
@@ -551,14 +566,35 @@ if(EMSCRIPTEN)
     #   Emscripten maps stdout → browser console so spdlog works fine on web.
     target_compile_definitions(AtmosphericEngine PUBLIC BT_THREADSAFE=1)
     target_link_libraries(AtmosphericEngine PUBLIC spdlog::spdlog)
-    # -pthread        : enable WASM threads (SharedArrayBuffer + Atomics)
     # -sFETCH=1       : enable emscripten_fetch (XHR + IndexedDB persistence)
     #                   used by FileSystem (web platform implementation)
-    # -sUSE_PTHREADS=1              : compile with pthread support (Web Workers)
-    # -sPTHREAD_POOL_SIZE           : pre-spawn workers to avoid first-use latency
-    # -sPROXY_TO_PTHREAD=1          : run main() on a worker so blocking Wait()
-    #                                 calls do not freeze the browser main thread
-    target_compile_options(AtmosphericEngine PUBLIC -pthread)
+    set(_AE_WEB_LINK_OPTIONS
+        -sWASM=1 -O3 -sUSE_GLFW=3
+        -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1
+        -sFETCH=1
+        "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free','_ae_load_editor_scene','_ae_load_editor_scene_json','_ae_add_scene','_ae_unload_scene','_ae_get_loaded_scenes','_ae_get_last_loaded_scene','_ae_reset_scene','_ae_get_version','_ae_is_ready','_ae_mount_file','_ae_get_scene_error']"
+        "SHELL:--post-js ${CMAKE_CURRENT_SOURCE_DIR}/src/post.js")
+
+    if(AE_WEB_THREADS)
+        # -pthread              : enable WASM threads (SharedArrayBuffer + Atomics)
+        # -sUSE_PTHREADS=1      : compile with pthread support (Web Workers)
+        # -sPTHREAD_POOL_SIZE   : pre-spawn workers to avoid first-use latency
+        target_compile_options(AtmosphericEngine PUBLIC -pthread)
+        list(APPEND _AE_WEB_LINK_OPTIONS
+            -sUSE_PTHREADS=1
+            -sINITIAL_MEMORY=134217728
+            -sMAXIMUM_MEMORY=536870912
+            "-sEXPORTED_RUNTIME_METHODS=['requestFullscreen','ccall','HEAPU8','HEAPU32','HEAPF32','callMain']"
+            "-sPTHREAD_POOL_SIZE=(/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) ? Math.min(4, navigator.hardwareConcurrency || 2) : Math.min(16, navigator.hardwareConcurrency || 4))")
+    else()
+        # Without shared memory the heap can grow as needed, so it starts small.
+        list(APPEND _AE_WEB_LINK_OPTIONS
+            -sINITIAL_MEMORY=33554432
+            -sALLOW_MEMORY_GROWTH=1
+            -sMAXIMUM_MEMORY=2147483648
+            "-sEXPORTED_RUNTIME_METHODS=['requestFullscreen','ccall','HEAPU8','HEAPU32','HEAPF32','callMain']")
+    endif()
+
     if(AE_USE_WEBGPU)
         target_compile_definitions(AtmosphericEngine PUBLIC AE_USE_WEBGPU)
         target_compile_options(AtmosphericEngine PUBLIC --use-port=emdawnwebgpu)
@@ -570,32 +606,9 @@ if(EMSCRIPTEN)
         # to work at runtime.
         # --closure=1 is recommended in release builds to reduce emdawnwebgpu JS size.
         # TODO: switch ImGui backend to imgui_impl_wgpu once WebGPU path is stable.
-        target_link_options(AtmosphericEngine INTERFACE
-            -sWASM=1 -O3 -sUSE_GLFW=3
-            --use-port=emdawnwebgpu
-            -sASYNCIFY=1
-            -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1
-            -sFETCH=1
-            -sUSE_PTHREADS=1
-            -sINITIAL_MEMORY=134217728
-            -sMAXIMUM_MEMORY=536870912
-            "-sPTHREAD_POOL_SIZE=(/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) ? Math.min(4, navigator.hardwareConcurrency || 2) : Math.min(16, navigator.hardwareConcurrency || 4))"
-            "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free','_ae_load_editor_scene','_ae_load_editor_scene_json','_ae_add_scene','_ae_unload_scene','_ae_get_loaded_scenes','_ae_get_last_loaded_scene','_ae_reset_scene','_ae_get_version','_ae_is_ready','_ae_mount_file','_ae_get_scene_error']"
-            "-sEXPORTED_RUNTIME_METHODS=['requestFullscreen','ccall','HEAPU8','callMain']"
-            "SHELL:--post-js ${CMAKE_CURRENT_SOURCE_DIR}/src/post.js")
-    else()
-        target_link_options(AtmosphericEngine INTERFACE
-            -sWASM=1 -O3 -sUSE_GLFW=3
-            -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1
-            -sFETCH=1
-            -sUSE_PTHREADS=1
-            -sINITIAL_MEMORY=134217728
-            -sMAXIMUM_MEMORY=536870912
-            "-sPTHREAD_POOL_SIZE=(/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) ? Math.min(4, navigator.hardwareConcurrency || 2) : Math.min(16, navigator.hardwareConcurrency || 4))"
-            "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free','_ae_load_editor_scene','_ae_load_editor_scene_json','_ae_add_scene','_ae_unload_scene','_ae_get_loaded_scenes','_ae_get_last_loaded_scene','_ae_reset_scene','_ae_get_version','_ae_is_ready','_ae_mount_file','_ae_get_scene_error']"
-            "-sEXPORTED_RUNTIME_METHODS=['requestFullscreen','ccall','HEAPU8','callMain']"
-            "SHELL:--post-js ${CMAKE_CURRENT_SOURCE_DIR}/src/post.js")
+        list(APPEND _AE_WEB_LINK_OPTIONS --use-port=emdawnwebgpu -sASYNCIFY=1)
     endif()
+    target_link_options(AtmosphericEngine INTERFACE ${_AE_WEB_LINK_OPTIONS})
 else()
     target_compile_definitions(AtmosphericEngine PUBLIC BT_THREADSAFE=1)
     if(NOT IOS)
@@ -670,6 +683,31 @@ if(EMSCRIPTEN)
             -Ddst="${_AE_WASM_OUT}/atmos.worker.js"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/copy_if_exists.cmake"
         COMMENT "Assembling @atmospheric/engine package → ${_AE_WASM_OUT}"
+    )
+endif()
+
+# ── AtmosJs — the engine as a JavaScript library ──────────────────────────────
+# The JavaScript frontend: bindings/ exposes the engine's API through embind the
+# way frontends/lua does through sol2, and src/ puts a TypeScript API on top of
+# it. One build makes one module, for this build's backend and threading mode;
+# scripts/buildJs.sh makes all four and assembles the npm package.
+if(EMSCRIPTEN)
+    file(GLOB _AE_JS_SOURCES CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/frontends/js/*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/frontends/js/bindings/*.cpp)
+    add_executable(AtmosJs ${_AE_JS_SOURCES})
+    target_link_libraries(AtmosJs PRIVATE AtmosphericEngine)
+    # The linker packs the assets, so a changed shader has to link again.
+    file(GLOB_RECURSE _AE_JS_ASSETS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/default_assets/*)
+    set_target_properties(AtmosJs PROPERTIES
+        LINK_DEPENDS "${_AE_JS_ASSETS}"
+        OUTPUT_NAME atmos
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/AtmosJs"
+    )
+    target_link_options(AtmosJs PRIVATE
+        -lembind
+        -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker
+        "SHELL:--preload-file ${CMAKE_CURRENT_SOURCE_DIR}/default_assets@assets"
     )
 endif()
 

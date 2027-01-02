@@ -36,7 +36,7 @@ static void DrawScreenQuadVAO(GLuint vao) {
 // camera matrices and destination target through this instead of reading the
 // main camera / sceneRT directly. Declared in renderer.hpp so ForwardOpaquePass
 // / WorldCanvasPass (renderer.cpp) resolve the view identically.
-ResolvedView ResolveView(const Renderer& renderer, CameraComponent* camera) {
+ResolvedView ResolveView(const Renderer& renderer, const CameraView* camera) {
     if (const RenderViewOverride* ov = renderer.viewOverride) {
         return { ov->view,      ov->proj,    ov->eyePos, ov->target ? ov->target : renderer.sceneRT.get(),
                  ov->clipPlane, ov->flipCull };
@@ -107,9 +107,9 @@ void SunPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
-        LightComponent* light = ctx->GetMainLight();
+        const LightView* light = ctx->GetShownLight();
         SunComponent* sun = ctx->GetMainSun();
         if (!sun) return;
 
@@ -192,9 +192,9 @@ void SunPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder
     ShaderProgram* shader = AssetManager::Get().GetShader("sun");
     if (!shader) return;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
-    LightComponent* light = ctx->GetMainLight();
+    const LightView* light = ctx->GetShownLight();
     SunComponent* sun = ctx->GetMainSun();
     if (!sun) return;
 
@@ -327,7 +327,7 @@ void SkyboxPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
 
         ResolvedView rv = ResolveView(renderer, camera);
@@ -364,7 +364,7 @@ void SkyboxPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
     ShaderProgram* shader = AssetManager::Get().GetShader("skybox");
     if (!shader) return;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
 
     ResolvedView rv = ResolveView(renderer, camera);
@@ -498,13 +498,13 @@ void VoxelChunkPass::UnregisterWorld(VoxelWorld* w) {
 void VoxelChunkPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
-        const auto& gpuQueueCmds = renderer.GetOpaqueQueue();
-        if (gpuQueueCmds.empty()) return;
+        const auto& chunks = ctx->renderList.GetVoxels();
+        if (chunks.empty()) return;
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
-        LightComponent* light = ctx->GetMainLight();
+        const LightView* light = ctx->GetShownLight();
 
         ResolvedView rv = ResolveView(renderer, camera);
         if (!_pipeline) {
@@ -526,16 +526,14 @@ void VoxelChunkPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Command
             glm::mat4 model;
         };
         std::vector<DrawItem> draws;
-        draws.reserve(gpuQueueCmds.size());
-        for (const auto& sortable : gpuQueueCmds) {
-            const auto& cmd = sortable.cmd;
-            Mesh* mesh = AssetManager::Get().GetMeshPtr(cmd.mesh);
-            if (!mesh || mesh->type != MeshType::VOXEL) continue;
+        draws.reserve(chunks.size());
+        for (const auto& batch : chunks) {
+            Mesh* mesh = batch.look.mesh;
             if (!mesh->UsesRenderMesh()) continue;
-            if (!ChunkInFrustum(viewFrustum, cmd.transform)) continue;
             Buffer* buf = ctx->GetRenderMesh(mesh->GetRenderMeshHandle());
             if (!buf || !buf->IsInitialized() || buf->GetVertexCount() == 0) continue;
-            draws.push_back({ buf, cmd.transform });
+            for (uint32_t i = 0; i < batch.count; ++i)
+                if (ChunkInFrustum(viewFrustum, batch.Place(i))) draws.push_back({ buf, batch.Place(i) });
         }
         if (draws.empty()) return;
 
@@ -588,15 +586,15 @@ void VoxelChunkPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Command
         return;
     }
 #endif
-    const auto& queue = renderer.GetOpaqueQueue();
-    if (queue.empty()) return;
+    const auto& chunks = ctx->renderList.GetVoxels();
+    if (chunks.empty()) return;
 
     ShaderProgram* shader = AssetManager::Get().GetShader("voxel");
     if (!shader) return;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
-    LightComponent* light = ctx->GetMainLight();
+    const LightView* light = ctx->GetShownLight();
 
     ResolvedView rv = ResolveView(renderer, camera);
     glViewport(0, 0, rv.target->GetWidth(), rv.target->GetHeight());
@@ -623,18 +621,11 @@ void VoxelChunkPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Command
     shader->SetUniform("u_fogDensity", 0.00001f);// VX: scene.py u_fog_density
     shader->SetUniform("u_aoStrength", aoEnabled ? aoStrength : 0.0f);
 
-    // Palette lives on the first voxel command's VoxelMaterial (one palette per
-    // world per queue). Fallback keeps the historical default alive if a queue
-    // slipped in without a VoxelMaterial (test fixtures, out-of-tree examples).
+    // Palette lives on the first chunk's VoxelMaterial (one palette per world).
+    // Fallback keeps the historical default alive if it has no VoxelMaterial
+    // (test fixtures, out-of-tree examples).
     int palette = 4;
-    for (const auto& sortable : queue) {
-        Mesh* m = AssetManager::Get().GetMeshPtr(sortable.cmd.mesh);
-        if (!m || m->type != MeshType::VOXEL) continue;
-        if (auto* vm = dynamic_cast<VoxelMaterial*>(AssetManager::Get().ResolveMaterial(m->GetMaterial()))) {
-            palette = vm->paletteIndex;
-        }
-        break;
-    }
+    if (auto* vm = dynamic_cast<VoxelMaterial*>(chunks.front().look.material)) palette = vm->paletteIndex;
     shader->SetUniform("u_paletteIndex", palette);
 
     // ── VoxelGI (VCT) + VXAO ──────────────────────────────────────────────────
@@ -697,18 +688,14 @@ void VoxelChunkPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Command
 #endif
 
     const Frustum viewFrustum(viewProj);
-    for (const auto& sortable : queue) {
-        const auto& cmd = sortable.cmd;
-        Mesh* mesh = AssetManager::Get().GetMeshPtr(cmd.mesh);
-
-        if (!mesh || mesh->type != MeshType::VOXEL) continue;
+    for (const auto& batch : chunks) {
+        Mesh* mesh = batch.look.mesh;
         if (!mesh->UsesRenderMesh()) continue;
-        if (!ChunkInFrustum(viewFrustum, cmd.transform)) continue;
-
-        shader->SetUniform("u_model", cmd.transform);
-
         Buffer* buf = ctx->GetRenderMesh(mesh->GetRenderMeshHandle());
-        if (buf && buf->IsInitialized() && buf->GetVertexCount() > 0) {
+        if (!buf || !buf->IsInitialized() || buf->GetVertexCount() == 0) continue;
+        for (uint32_t i = 0; i < batch.count; ++i) {
+            if (!ChunkInFrustum(viewFrustum, batch.Place(i))) continue;
+            shader->SetUniform("u_model", batch.Place(i));
             buf->Draw(nullptr, PrimitiveTopology::Triangles);
         }
     }
@@ -828,13 +815,13 @@ void WaterPass::_ensureDrawCapacity(uint32_t drawCount) {
 void WaterPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
-        const auto& queue = renderer.GetTransparentQueue();
-        if (queue.empty()) return;
+        const auto& batches = ctx->renderList.GetTransparent();
+        if (batches.empty()) return;
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
-        LightComponent* light = ctx->GetMainLight();
+        const LightView* light = ctx->GetShownLight();
 
         // Auxiliary views (portal recursion) drive us via viewOverride: render
         // into the aux RT, reflection off (it was computed for the main camera).
@@ -858,13 +845,12 @@ void WaterPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncod
             WaterMaterial wd;
         };
         std::vector<DrawItem> draws;
-        draws.reserve(queue.size());
-        for (const auto& sortable : queue) {
-            const auto& cmd = sortable.cmd;
-            Mesh* mesh = AssetManager::Get().GetMeshPtr(cmd.mesh);
-            if (!mesh || mesh->type != MeshType::PRIM) continue;
-            Material* mat = AssetManager::Get().ResolveMaterial(mesh->GetMaterial());
-            if (!mat || mat->renderQueue != RenderQueue::Transparent) continue;
+        draws.reserve(batches.size());
+        for (const auto& batch : batches) {
+            Mesh* mesh = batch.look.mesh;
+            if (mesh->type != MeshType::PRIM) continue;
+            Material* mat = batch.look.material;
+            if (mat->renderQueue != RenderQueue::Transparent) continue;
             if (dynamic_cast<PortalMaterial*>(mat)) continue;// drawn by PortalSurfacePass
             if (!mesh->UsesRenderMesh()) continue;
             Buffer* buf = ctx->GetRenderMesh(mesh->GetRenderMeshHandle());
@@ -879,7 +865,8 @@ void WaterPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncod
                 wd.reflectionStrength = mat->reflectionStrength;
                 wd.reflectionDistortion = mat->reflectionDistortion;
             }
-            draws.push_back({ buf, cmd.transform, wd });
+            for (uint32_t i = 0; i < batch.count; ++i)
+                draws.push_back({ buf, batch.Place(i), wd });
         }
         if (draws.empty()) return;
 
@@ -957,15 +944,15 @@ void WaterPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncod
         return;
     }
 #endif
-    const auto& queue = renderer.GetTransparentQueue();
-    if (queue.empty()) return;
+    const auto& batches = ctx->renderList.GetTransparent();
+    if (batches.empty()) return;
 
     ShaderProgram* shader = AssetManager::Get().GetShader("water");
     if (!shader) return;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
-    LightComponent* light = ctx->GetMainLight();
+    const LightView* light = ctx->GetShownLight();
 
     // Auxiliary views (portal recursion) drive us via viewOverride: render into
     // the aux RT with reflection off (it was computed for the main camera). The
@@ -1042,16 +1029,13 @@ void WaterPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncod
     glPolygonMode(GL_FRONT_AND_BACK, renderer.wireframeEnabled ? GL_LINE : GL_FILL);
 #endif
 
-    for (const auto& s : queue) {
-        const auto& cmd = s.cmd;
-        Mesh* mesh = AssetManager::Get().GetMeshPtr(cmd.mesh);
-        if (!mesh) continue;
-
-        Material* mat = AssetManager::Get().ResolveMaterial(mesh->GetMaterial());
-        if (!mat || mat->renderQueue != RenderQueue::Transparent) continue;
+    for (const auto& batch : batches) {
+        Mesh* mesh = batch.look.mesh;
+        Material* mat = batch.look.material;
+        if (mat->renderQueue != RenderQueue::Transparent) continue;
         if (dynamic_cast<PortalMaterial*>(mat)) continue;// drawn by PortalSurfacePass
 
-        auto* wm = dynamic_cast<WaterMaterial*>(AssetManager::Get().ResolveMaterial(mesh->GetMaterial()));
+        auto* wm = dynamic_cast<WaterMaterial*>(mat);
         shader->SetUniform("u_waterLine", wm ? wm->waterLine : 32.0f);
         shader->SetUniform("u_waveStrength", wm ? wm->waveStrength : 0.1f);
         shader->SetUniform("u_waveSpeed", wm ? wm->waveSpeed : 1.0f);
@@ -1065,10 +1049,12 @@ void WaterPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncod
         bool wantsRefl = reflActive && mat->planarReflection;
         shader->SetUniform("u_reflStrength", wantsRefl ? mat->reflectionStrength : 0.0f);
         shader->SetUniform("u_reflDistortion", mat->reflectionDistortion);
-        shader->SetUniform("u_model", cmd.transform);
 
         glBindVertexArray(mesh->vao);
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh->triCount * 3), GL_UNSIGNED_SHORT, nullptr);
+        for (uint32_t i = 0; i < batch.count; ++i) {
+            shader->SetUniform("u_model", batch.Place(i));
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh->triCount * 3), GL_UNSIGNED_SHORT, nullptr);
+        }
         glBindVertexArray(0);
     }
 
@@ -1091,26 +1077,23 @@ PlanarReflectionPass::~PlanarReflectionPass() = default;
 void PlanarReflectionPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
     _active = false;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
 
     // Find the first draw whose material opts in; its transform defines the
-    // mirror plane (position + up axis). Water sits in the transparent queue,
-    // so scan that first; a future opaque mirror is found via the opaque queue.
+    // mirror plane (position + up axis). Water is transparent, so look
+    // there first; a future opaque mirror is found among the opaque ones.
     glm::mat4 reflTransform(1.0f);
-    auto scan = [&](const auto& queue) {
-        for (const auto& s : queue) {
-            Mesh* mesh = AssetManager::Get().GetMeshPtr(s.cmd.mesh);
-            if (!mesh) continue;
-            Material* mat = AssetManager::Get().ResolveMaterial(mesh->GetMaterial());
-            if (mat && mat->planarReflection) {
-                reflTransform = s.cmd.transform;
-                return true;
-            }
+    auto scan = [&](const std::vector<RenderList::Batch>& batches) {
+        for (const auto& batch : batches) {
+            if (!batch.look.material->planarReflection) continue;
+            reflTransform = batch.Place();
+            return true;
         }
         return false;
     };
-    if (!scan(renderer.GetTransparentQueue()) && !scan(renderer.GetOpaqueQueue())) return;
+    const RenderList& list = ctx->renderList;
+    if (!scan(list.GetTransparent()) && !scan(list.GetOpaque()) && !scan(list.GetVoxels())) return;
 
     glm::vec3 planeN = glm::normalize(glm::vec3(reflTransform[1]));
     glm::vec3 planeP = glm::vec3(reflTransform[3]);

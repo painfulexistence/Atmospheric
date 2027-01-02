@@ -55,7 +55,7 @@ void Text2DComponent::OnDetach() {
 
 void Text2DComponent::Draw(BatchRenderer2D* renderer) {
     if (_text.empty()) return;
-    if (!gameObject->isActive) return;
+    if (!gameObject->IsShown()) return;
 
     auto* graphics = GraphicsSubsystem::Get();
     if (!graphics) return;
@@ -70,7 +70,7 @@ void Text2DComponent::Draw(BatchRenderer2D* renderer) {
     glm::vec2 textSize = graphics->MeasureText(fontID, _text, scale);
 
     // Get world transform (includes parent transforms)
-    glm::mat4 worldTransform = gameObject->GetTransform();
+    glm::mat4 worldTransform = gameObject->GetShownTransform();
     auto worldPos = glm::vec3(worldTransform[3]);
 
     // Calculate alignment offset within the bounding box

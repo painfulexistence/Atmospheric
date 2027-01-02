@@ -421,7 +421,7 @@ TerrainStreamer::TileSlot* TerrainStreamer::AcquireSlot(int lod) {
 
     GameObject* go = _app->CreateGameObject(glm::vec3(0.0f));
     go->SetName(name);
-    go->parent = _root;
+    go->SetParent(_root);
     slot->go = go;
 
     Mesh* mesh = MeshBuilder::CreateTerrainTile(
@@ -608,7 +608,7 @@ void TerrainStreamer::UpdateEntities(glm::ivec2 camTile) {
             } else {
                 go = _props.spawnEntityFn(_app, placement);
                 if (!go) continue;
-                go->parent = _root;
+                go->SetParent(_root);
             }
             go->SetPosition(placement.position);
             go->SetRotation(glm::vec3(0.0f, placement.yaw, 0.0f));
@@ -628,7 +628,7 @@ void TerrainStreamer::UpdateEntities(glm::ivec2 camTile) {
             } else {
                 go = _app->CreateGameObject(glm::vec3(0.0f));
                 go->SetName(fmt::format("entity_cloud_{}", type));
-                go->parent = _root;
+                go->SetParent(_root);
                 go->AddComponent<MeshInstancerComponent>(MeshInstancerProps{ .prototype = _props.entityMeshes[type] });
             }
             if (auto* instancer = go->GetComponent<MeshInstancerComponent>()) {
@@ -660,7 +660,7 @@ void TerrainStreamer::AssignCollider(ColliderSlot& slot, TileSlot* tile) {
         slot.heightGrid->Assign(std::move(interior), n + 1, n + 1);
         slot.go = _app->CreateGameObject(center);
         slot.go->SetName("terrainstream_collider_" + std::to_string(&slot - _colliders.data()));
-        slot.go->parent = _root;
+        slot.go->SetParent(_root);
         // btHeightfieldTerrainShape spans (res-1) cells at worldSize/res
         // scaling; stretch worldSize so the collider covers the tile exactly.
         const int res = _props.colliderResolution;
@@ -860,7 +860,7 @@ TerrainStreamer::GrassCell* TerrainStreamer::AcquireGrassCell() {
 
     GameObject* go = _app->CreateGameObject(glm::vec3(0.0f));
     go->SetName(name);
-    go->parent = _root;
+    go->SetParent(_root);
     go->SetActive(false);// stays hidden until the first mesh upload
     gc->go = go;
 

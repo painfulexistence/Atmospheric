@@ -19,6 +19,7 @@ struct WindowProps {
     bool floating = false;
     bool fullscreen = false;
     bool vsync = VSYNC_ON;
+    int samples = 4;// MSAA samples of the window's framebuffer, 0 = off
 };
 
 // Active graphics backend.

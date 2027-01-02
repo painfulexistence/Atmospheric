@@ -468,12 +468,12 @@ public:
 private:
     void checkCollisions() {
         for (auto* b : _bullets) {
-            if (!b->isActive) continue;
+            if (!b->IsActive()) continue;
             auto* bm = b->GetComponent<BulletMovementComponent>();
             if (!bm || bm->GetType() < 0) continue;
             glm::vec3 bpos = b->GetPosition();
             for (auto* e : _enemies) {
-                if (!e->isActive) continue;
+                if (!e->IsActive()) continue;
                 glm::vec3 epos = e->GetPosition();
                 if (aabb(bpos.x, bpos.y, 8, 8, epos.x, epos.y, 32, 32)) {
                     b->SetActive(false);
@@ -494,7 +494,7 @@ private:
     }
 
     void flushDead() {
-        auto inactive = [](GameObject* g) { return !g->isActive; };
+        auto inactive = [](GameObject* g) { return !g->IsActive(); };
         _bullets.erase(std::remove_if(_bullets.begin(), _bullets.end(), inactive), _bullets.end());
         _enemies.erase(std::remove_if(_enemies.begin(), _enemies.end(), inactive), _enemies.end());
     }

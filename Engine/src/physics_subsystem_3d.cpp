@@ -5,10 +5,12 @@
 #include "job_system.hpp"
 #include "physics_debug_drawer.hpp"
 #include "rigidbody_component.hpp"
+#include "transforms.hpp"
 #include <BulletCollision/CollisionDispatch/btCollisionDispatcherMt.h>
 #include <BulletDynamics/ConstraintSolver/btSequentialImpulseConstraintSolverMt.h>
 #include <algorithm>
 #include <spdlog/spdlog.h>
+#include <utility>
 
 class RaycastCallback : public btCollisionWorld::ClosestRayResultCallback {
 private:
@@ -115,6 +117,18 @@ void Physics3DSubsystem::Process(float dt) {
     }
 }
 
+void Physics3DSubsystem::MoveGameObjects() {
+    auto& transforms = Transforms::Get();
+    for (RigidbodyComponent* body : _impostors) {
+        if (body->IsKinematic()) continue;
+        GameObject* go = body->gameObject;
+        // A body does not go where the object's parent goes, so put it back.
+        const bool hasBeenTaken = go->GetParent() && transforms.HasMoved(go->GetRow());
+        if (!std::exchange(body->_motionState->hasMoved, false) && !hasBeenTaken) continue;
+        go->SyncObjectTransform(body->GetWorldTransform());
+    }
+}
+
 void Physics3DSubsystem::DrawImGui(float dt) {
     if (ImGui::CollapsingHeader("Physics", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Text("Number of manifolds: %d", _dispatcher->getNumManifolds());
@@ -186,6 +200,11 @@ void Physics3DSubsystem::DestroyCollider(ColliderID col) {
     _colliders.erase(col);
 }
 
+btCollisionShape* Physics3DSubsystem::GetCollider(ColliderID col) const {
+    auto it = _colliders.find(col);
+    return it != _colliders.end() ? it->second.get() : nullptr;
+}
+
 bool Physics3DSubsystem::Raycast(const glm::vec3& from, const glm::vec3& to, RaycastHit& hit) {
     btVector3 rayFrom(from.x, from.y, from.z);
     btVector3 rayTo(to.x, to.y, to.z);
@@ -200,6 +219,8 @@ bool Physics3DSubsystem::Raycast(const glm::vec3& from, const glm::vec3& to, Ray
         hit.point = glm::vec3(hitPoint.x(), hitPoint.y(), hitPoint.z());
         hit.normal = glm::vec3(hitNormal.x(), hitNormal.y(), hitNormal.z());
         hit.gameObject = hitObject;
+        hit.hitFraction = callback.m_closestHitFraction;
+        hit.hitDistance = glm::distance(from, to) * hit.hitFraction;
         return true;
     } else {
         return false;

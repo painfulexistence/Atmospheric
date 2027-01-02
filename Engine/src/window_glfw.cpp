@@ -234,7 +234,7 @@ Window::Window(WindowProps props) {
 #endif
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
     glfwWindowHint(GLFW_OPENGL_DEBUG_CONTEXT, GL_TRUE);
-    glfwWindowHint(GLFW_SAMPLES, 4);
+    glfwWindowHint(GLFW_SAMPLES, props.samples);
     glfwWindowHint(GLFW_RESIZABLE, props.resizable ? GLFW_TRUE : GLFW_FALSE);
     glfwWindowHint(GLFW_FLOATING, props.floating ? GLFW_TRUE : GLFW_FALSE);
 
@@ -412,7 +412,10 @@ void Window::EndImGuiFrame() {
     if (_webGPUCanvas) return;
 #endif
     ImGui::Render();
-    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    // Even with nothing to draw this reads back the state of OpenGL, and in a browser
+    // every such question waits until the GPU is done with the whole frame.
+    ImDrawData* drawData = ImGui::GetDrawData();
+    if (drawData->CmdListsCount > 0) ImGui_ImplOpenGL3_RenderDrawData(drawData);
 }
 
 void Window::DeinitImGui() {

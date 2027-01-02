@@ -29,7 +29,8 @@ void GameLayer::OnRender(float dt) {
     RmlUiManager::Get()->Render();
 
     // Render the frame (executes all passes including UI)
-    GraphicsSubsystem::Get()->Render(_app->GetMainCamera(), dt);
+    auto* graphics = GraphicsSubsystem::Get();
+    graphics->Render(dt);
     // Nevertheless, glFinish() can force the GPU process all the commands synchronously.
     // glFinish();
 }

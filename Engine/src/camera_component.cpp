@@ -67,6 +67,10 @@ void CameraComponent::SetPerspective(float fov, float aspectRatio, float nearCli
     _projectionMatrix = glm::perspective(glm::radians(fov), aspectRatio, nearClip, farClip);
 }
 
+void CameraComponent::SetAspectRatio(float aspectRatio) {
+    SetPerspective(_fov, aspectRatio, _nearZ, _farZ);
+}
+
 void CameraComponent::SetOrthographic(float width, float height, float nearClip, float farClip) {
     _isOrthographic = true;
     _orthoWidth = width;
@@ -93,6 +97,10 @@ glm::mat4 CameraComponent::GetViewMatrix() {
 
 glm::mat4 CameraComponent::GetProjectionMatrix() {
     return _projectionMatrix;
+}
+
+CameraView CameraComponent::GetView() {
+    return { GetEyePosition(), GetEyeDirection(), GetViewMatrix(), _projectionMatrix, _isOrthographic };
 }
 
 // Exact bit compare — GetViewMatrix() returns identical bits when the

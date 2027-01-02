@@ -1,11 +1,20 @@
 #pragma once
 #include "component.hpp"
 #include "globals.hpp"
+#include "transforms.hpp"
 
+// The place of its GameObject, which is a row of Transforms.
 class TransformComponent : public Component {
 public:
     TransformComponent(GameObject* owner, glm::vec3 position, glm::vec3 rotation, glm::vec3 scale);
-    ~TransformComponent() = default;
+    ~TransformComponent();
+
+    TransformComponent(const TransformComponent&) = delete;
+    TransformComponent& operator=(const TransformComponent&) = delete;
+
+    uint32_t GetRow() const {
+        return _row;
+    }
 
     std::string GetName() const override {
         return "Transform";
@@ -14,14 +23,14 @@ public:
     void DrawImGui() override;
 
     // Position
-    inline glm::vec3 GetPosition() const {
-        return _position;
+    glm::vec3 GetPosition() const {
+        return Transforms::Get().GetPosition(_row);
     }
     void SetPosition(const glm::vec3& position);
 
     // Rotation (radians)
-    inline glm::vec3 GetRotation() const {
-        return _rotation;
+    glm::vec3 GetRotation() const {
+        return Transforms::Get().GetRotation(_row);
     }
     void SetRotation(const glm::vec3& rotation);
 
@@ -30,8 +39,8 @@ public:
     void SetEulerAngles(const glm::vec3& degrees);
 
     // Scale
-    inline glm::vec3 GetScale() const {
-        return _scale;
+    glm::vec3 GetScale() const {
+        return Transforms::Get().GetScale(_row);
     }
     void SetScale(const glm::vec3& scale);
 
@@ -44,15 +53,5 @@ public:
     void SyncWorldTransform(const glm::mat4& transform);
 
 private:
-    glm::vec3 _position{ 0, 0, 0 };
-    glm::vec3 _rotation{ 0, 0, 0 };
-    glm::vec3 _scale{ 1, 1, 1 };
-
-    glm::mat4 _localToWorld{ 1.0f };
-    glm::mat4 _worldToWorld{ 1.0f };
-
-    bool _isDirty = false;
-
-    void UpdateTransform();
-    void UpdatePositionRotationScale();
+    uint32_t _row;
 };

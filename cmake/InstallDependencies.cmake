@@ -10,6 +10,9 @@
 # Must be set before vcpkg.cmake is included/chainloaded.
 list(APPEND VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_LIST_DIR}/../triplets")
 
+# Ports of our own, as in the root CMakeLists.txt.
+list(APPEND VCPKG_OVERLAY_PORTS "${CMAKE_CURRENT_LIST_DIR}/../ports")
+
 # Defaults to the engine's own manifest (everything Atmospheric itself needs
 # to build). Downstream projects that require additional packages should
 # set(VCPKG_MANIFEST_DIR ...) to their own vcpkg.json BEFORE including this

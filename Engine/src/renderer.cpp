@@ -8,6 +8,7 @@
 #include "gl_buffer.hpp"
 #include "gl_render_target.hpp"
 #include "graphics_subsystem.hpp"
+#include "instance_buffer.hpp"
 #include "particle_subsystem.hpp"
 #include "physics_subsystem_2d.hpp"
 #include "vat.hpp"
@@ -19,6 +20,7 @@
 #include <utility>
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
 #include "command_encoder.hpp"
+#include "gpu_buffer.hpp"
 #include "gpu_canvas_pass.hpp"
 #include "gpu_pipeline.hpp"
 #include "gpu_render_target.hpp"
@@ -57,60 +59,32 @@ static GLenum GetGLPrimitiveType(PrimitiveTopology topology) {
     return GL_TRIANGLES;
 }
 
-// The material a command actually draws with: its own override when set,
-// otherwise the mesh's material (the historical coupling). Centralized so the
-// sort key, batch key, and every draw loop agree on one answer.
-static MaterialHandle EffectiveMaterial(const RenderCommand& cmd) {
-    if (cmd.material.IsValid()) return cmd.material;
-    Mesh* mesh = AssetManager::Get().GetMeshPtr(cmd.mesh);
-    return mesh ? mesh->GetMaterial() : MaterialHandle{};
+static void SetCulling(const Material& material, bool isOff = false) {
+    if (isOff || material.renderState.cull == CullMode::None) {
+        glDisable(GL_CULL_FACE);
+        return;
+    }
+    glCullFace(material.renderState.cull == CullMode::Front ? GL_FRONT : GL_BACK);
+    glEnable(GL_CULL_FACE);
 }
 
-struct RenderBatch {
-    MeshHandle mesh;
-    MaterialHandle material;// effective material shared by every instance
-    std::vector<InstanceData> instances;
-};
+static void DrawInstances(const RenderList::Batch& batch) {
+    batch.look.mesh->DrawInstances(
+        InstanceBuffer::Of(*batch.places),
+        batch.first,
+        batch.count,
+        GetGLPrimitiveType(batch.look.material->renderState.topology)
+    );
+}
 
-// Merges consecutive commands sharing the same (mesh, material) into one
-// instanced batch. The queue is pre-sorted, so equal keys are adjacent. A
-// command carrying an instance span (a MeshInstancerComponent's whole cloud) contributes
-// all of its instances at once; a plain command contributes its lone transform.
-// Scattered MeshRenderers and an instancer of the same mesh+material fold into
-// the same batch for free.
-static std::vector<RenderBatch> BuildBatches(const std::vector<Renderer::SortableCommand>& queue) {
-    std::vector<RenderBatch> batches;
-    RenderBatch currentBatch;
-    bool haveCurrent = false;
-
-    for (const auto& sortable : queue) {
-        const auto& cmd = sortable.cmd;
-        MaterialHandle effMat = EffectiveMaterial(cmd);
-
-        if (!haveCurrent || currentBatch.mesh != cmd.mesh || currentBatch.material != effMat) {
-            if (haveCurrent && !currentBatch.instances.empty()) {
-                batches.push_back(std::move(currentBatch));
-            }
-            currentBatch = RenderBatch{};
-            currentBatch.mesh = cmd.mesh;
-            currentBatch.material = effMat;
-            haveCurrent = true;
-        }
-
-        if (cmd.instances && cmd.instanceCount > 0) {
-            currentBatch.instances.insert(
-                currentBatch.instances.end(), cmd.instances, cmd.instances + cmd.instanceCount
-            );
-        } else {
-            currentBatch.instances.push_back(InstanceData{ cmd.transform });
-        }
-    }
-
-    if (haveCurrent && !currentBatch.instances.empty()) {
-        batches.push_back(std::move(currentBatch));
-    }
-
-    return batches;
+// Binds a texture, or one of the defaults (diffuse, normal, ao, roughness, metallic).
+static void BindTexture2D(int unit, TextureHandle texture, size_t fallback) {
+    const auto& defaults = AssetManager::Get().GetDefaultTextures();
+    glActiveTexture(GL_TEXTURE0 + unit);
+    if (texture.IsValid() && static_cast<uint32_t>(texture) != 0)
+        glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(texture));
+    else
+        glBindTexture(GL_TEXTURE_2D, fallback < defaults.size() ? static_cast<GLuint>(defaults[fallback]) : 0);
 }
 
 static constexpr int gmaxCanvasTextures = 32;
@@ -264,21 +238,9 @@ void Renderer::Resize(int width, int height) {
 }
 
 
-void Renderer::SubmitCommand(const RenderCommand& cmd) {
-    _commandList.push_back(cmd);
-}
-
-void Renderer::SubmitShadowOnlyCommand(const RenderCommand& cmd) {
-    // Bypass BucketCommands entirely — this queue is drawn only by ShadowPass,
-    // which doesn't consume the sort key. Wrap with a dummy zero key so
-    // BuildBatches's existing (mesh, material) grouping path works unchanged.
-    _shadowOnlyQueue.push_back(SortableCommand{ cmd, 0 });
-}
-
 std::vector<glm::mat4> Renderer::GetAuxViewProjs() {
-    // Last frame's aux views (submission runs before the passes). Portal
-    // recursion levels plus the water reflection, so the submission side can
-    // union-cull against them instead of disabling culling entirely.
+    // Last frame's aux views (the render list is made before the passes run):
+    // portal recursion levels plus the water reflection.
     std::vector<glm::mat4> out;
     if (auto* portals = GetPass<PortalPass>()) {
         const auto& vps = portals->ActiveViewProjs();
@@ -305,42 +267,6 @@ void Renderer::EndTransformFeedbackPass() {
     glDisable(GL_RASTERIZER_DISCARD);
 }
 
-void Renderer::SortAndBucket(const glm::vec3& cameraPos) {
-    ZoneScopedN("Renderer::SortAndBucket");
-    // Clear previous frame's sorted queues
-    _opaqueQueue.clear();
-    _transparentQueue.clear();
-    // _hudQueue.clear(); // Managed separately
-    _gizmoQueue.clear();
-    _afterOpaqueQueue.clear();
-    // Shadow-only casters are refilled per frame directly (they bypass
-    // BucketCommands), so drop the previous frame's set here.
-    _shadowOnlyQueue.clear();
-
-    // Bucket commands based on material properties
-    BucketCommands(cameraPos);
-
-    // Sort each queue appropriately
-    SortOpaque();
-    SortTransparent();
-
-    // Clear command buffer
-    _commandList.clear();
-}
-
-// Resolves a mesh's material handle; draws that lost their material (e.g.
-// after a scene unload) fall back to default-constructed material state
-// instead of dereferencing a dangling pointer.
-static Material* ResolveMaterialOrFallback(MaterialHandle handle) {
-    if (Material* mat = AssetManager::Get().ResolveMaterial(handle)) {
-        return mat;
-    }
-    // Neutral PBR default so downstream PBRMaterial casts (factors, maps)
-    // succeed and the draw shades like any other untextured surface.
-    static PBRMaterial gfallback{ MaterialProps{} };
-    return &gfallback;
-}
-
 // Binds a VAT clip's position texture (unit 8) and playback uniforms onto a
 // depth/shadow shader, so a VAT mesh casts a shadow matching its animation.
 // Falls back to vat_enabled=0 (rest pose) when the clip isn't ready. The forward
@@ -358,78 +284,6 @@ static void BindVATDepthUniforms(ShaderProgram* shader, VATMaterial* vatMat) {
     shader->SetUniform(std::string("vat_time"), vatMat ? vatMat->normalizedTime : 0.0f);
 }
 
-uint64_t Renderer::CalculateSortKey(const RenderCommand& cmd, const glm::vec3& cameraPos) {
-    MaterialHandle effMat = EffectiveMaterial(cmd);
-    Material* mat = AssetManager::Get().ResolveMaterial(effMat);
-    if (!mat) return 0;
-
-    // Calculate depth (distance from camera)
-    auto objPos = glm::vec3(cmd.transform[3]);
-    float depth = glm::length(objPos - cameraPos);
-
-    // Get render queue
-    int renderQueue = mat->GetFinalRenderQueue();
-
-    // Get material and mesh IDs for batching; handle IDs are stable across
-    // runs, unlike the pointer bits used before. Material is the *effective*
-    // one (override or mesh's), so overridden draws sort next to their true
-    // material and batch together.
-    uint32_t materialID = effMat.id & 0xFFFF;
-    uint32_t meshID = cmd.mesh.id & 0xFFFF;
-
-    // Generate 64-bit sort key
-    // [16 bits: render queue] [16 bits: depth] [16 bits: material] [16 bits: mesh]
-    uint64_t key = 0;
-    key |= static_cast<uint64_t>(renderQueue & 0xFFFF) << 48;
-    // Clamp before converting: float-to-uint16 is undefined past 65535, and
-    // open-world depths exceed 655m routinely. Distant draws saturate the
-    // depth bits and fall back to material/mesh ordering, which is fine.
-    key |= static_cast<uint64_t>(static_cast<uint16_t>(std::min(depth * 100.0f, 65535.0f)) & 0xFFFF) << 32;
-    key |= static_cast<uint64_t>(materialID & 0xFFFF) << 16;
-    key |= static_cast<uint64_t>(meshID & 0xFFFF);
-
-    return key;
-}
-
-void Renderer::SortOpaque() {
-    // Front-to-back sorting: render near objects first to reduce overdraw
-    std::sort(_opaqueQueue.begin(), _opaqueQueue.end(), [](const SortableCommand& a, const SortableCommand& b) {
-        return a.sortKey < b.sortKey;
-    });
-}
-
-void Renderer::SortTransparent() {
-    // Back-to-front sorting: render far objects first for correct blending
-    std::sort(
-        _transparentQueue.begin(), _transparentQueue.end(), [](const SortableCommand& a, const SortableCommand& b) {
-            return a.sortKey > b.sortKey;
-        }
-    );
-}
-
-void Renderer::BucketCommands(const glm::vec3& cameraPos) {
-    for (const auto& cmd : _commandList) {
-        Material* mat = AssetManager::Get().ResolveMaterial(EffectiveMaterial(cmd));
-        if (!mat) continue;
-
-        int queue = mat->GetFinalRenderQueue();
-        uint64_t sortKey = CalculateSortKey(cmd, cameraPos);
-        SortableCommand sortable{ cmd, sortKey };
-
-        // Bucket based on render queue
-        if (queue < static_cast<int>(RenderQueue::Transparent)) {
-            _opaqueQueue.push_back(sortable);
-        } else if (queue < static_cast<int>(RenderQueue::Overlay)) {
-            _transparentQueue.push_back(sortable);
-        } else {
-            // _hudQueue.push_back(sortable); // _hudQueue is now for RmlUi
-            // TODO: Handle overlay objects
-        }
-    }
-}
-
-// ... SortOpaque, SortTransparent ...
-
 void Renderer::RenderFrame(GraphicsSubsystem* ctx, float dt) {
     ZoneScopedN("Renderer::RenderFrame");
     AE_GL_PROBE(*this, "RenderFrame: entry");
@@ -444,15 +298,18 @@ void Renderer::RenderFrame(GraphicsSubsystem* ctx, float dt) {
     AE_GL_PROBE(*this, "RenderFrame: after query iOS FBO");
 #endif
     frameTime += dt;
-    SortAndBucket(ctx->GetMainCamera()->GetEyePosition());
 
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         GPUCommandEncoder gpuEnc;
         gpuEnc.encoder = wgpuDeviceCreateCommandEncoder(GfxFactory::GetWebGPUDevice(), nullptr);
 
-        sceneRT->Clear(clearColor);
-        _renderGraph->Render(ctx, *this, &gpuEnc);
+        if (sceneEnabled) {
+            sceneRT->Clear(clearColor);
+            _renderGraph->Render(ctx, *this, &gpuEnc);
+        } else {
+            RenderUIOnly(ctx, &gpuEnc);
+        }
 
         WGPUCommandBufferDescriptor cmdDesc{};
         WGPUCommandBuffer cmdBuffer = wgpuCommandEncoderFinish(gpuEnc.encoder, &cmdDesc);
@@ -464,11 +321,85 @@ void Renderer::RenderFrame(GraphicsSubsystem* ctx, float dt) {
     } else
 #endif
     {
-        _renderGraph->Render(ctx, *this);
+        if (sceneEnabled) {
+            _renderGraph->Render(ctx, *this);
+        } else {
+            RenderUIOnly(ctx, nullptr);
+        }
     }
 
     _hudQueue.clear();
     _canvasQueue.clear();
+}
+
+void Renderer::RenderUIOnly(GraphicsSubsystem* ctx, CommandEncoder* enc) {
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
+        WGPUTextureView view = GfxFactory::GetCurrentSwapchainView();
+        if (!view) return;
+        WGPURenderPassColorAttachment ca{};
+        ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+        ca.view = view;
+        ca.loadOp = WGPULoadOp_Clear;
+        ca.storeOp = WGPUStoreOp_Store;
+        ca.clearValue = { clearColor.r, clearColor.g, clearColor.b, clearColor.a };
+        WGPURenderPassDescriptor desc{};
+        desc.colorAttachmentCount = 1;
+        desc.colorAttachments = &ca;
+        WGPURenderPassEncoder pass =
+            wgpuCommandEncoderBeginRenderPass(static_cast<GPUCommandEncoder*>(enc)->encoder, &desc);
+        wgpuRenderPassEncoderEnd(pass);
+        wgpuRenderPassEncoderRelease(pass);
+        wgpuTextureViewRelease(view);
+        _renderGraph->GetPass<UIPass>()->Execute(ctx, *this, enc);
+        return;
+    }
+#endif
+    glBindFramebuffer(GL_FRAMEBUFFER, gl.finalFBO);
+    glClearColor(clearColor.r, clearColor.g, clearColor.b, clearColor.a);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    _renderGraph->GetPass<UIPass>()->Execute(ctx, *this, enc);
+}
+
+void Renderer::DrawCanvas(const std::function<void(BatchRenderer2D*)>& draw) {
+    BatchRenderer2D* batch = GetBatchRenderer();
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
+        batch->BeginCommands(glm::mat4(1.0f));
+        draw(batch);
+        batch->SetBlendMode(BlendMode::Alpha);
+        const auto commands = batch->DrainToCommands();
+        GPUCommandEncoder encoder;
+        encoder.encoder = wgpuDeviceCreateCommandEncoder(GfxFactory::GetWebGPUDevice(), nullptr);
+        m_GPUCanvasPass->Render(
+            &encoder,
+            { .open = [] { return false; }, .close = [] {} },
+            glm::mat4(1.0f),
+            commands,
+            batch->GetShaders(),
+            /*depthTest=*/false,
+            /*toSwapchain=*/true,
+            sceneRT ? static_cast<uint32_t>(sceneRT->GetNumSamples()) : 1u
+        );
+        WGPUCommandBuffer buffer = wgpuCommandEncoderFinish(encoder.encoder, nullptr);
+        wgpuQueueSubmit(GfxFactory::GetWebGPUQueue(), 1, &buffer);
+        wgpuCommandBufferRelease(buffer);
+        wgpuCommandEncoderRelease(encoder.encoder);
+        return;
+    }
+#endif
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+#if !defined(__EMSCRIPTEN__) && !defined(ANDROID) && !(defined(__APPLE__) && TARGET_OS_IOS)
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+#endif
+    const auto size = Window::Get()->GetPhysicalSize();
+    batch->BeginBatch(glm::mat4(1.0f), { gl.finalFBO, { size.width, size.height }, true });
+    draw(batch);
+    batch->SetBlendMode(BlendMode::Alpha);
+    batch->EndBatch();
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
 }
 
 void Renderer::CheckFramebufferStatus(const std::string& prefix) {
@@ -500,6 +431,10 @@ void Renderer::CheckFramebufferStatus(const std::string& prefix) {
 }
 
 void Renderer::CheckErrors(const std::string& prefix) {
+#ifdef NDEBUG
+    // Asking makes the CPU wait for the GPU.
+    return;
+#endif
     GLenum errorCode;
     while ((errorCode = glGetError()) != GL_NO_ERROR) {
         std::string error;
@@ -553,6 +488,7 @@ void Renderer::CreateRTs(const RenderTargetProps& props) {
 
     // 1. Create and set shadow pass attachments
     if (isGL) {
+        ++gl.shadowMapsBirth;
         for (int i = 0; i < MAX_UNI_LIGHTS; ++i) {
             GLuint map;
             glGenTextures(1, &map);
@@ -570,8 +506,10 @@ void Renderer::CreateRTs(const RenderTargetProps& props) {
             GLuint map;
             glGenTextures(1, &map);
             glBindTexture(GL_TEXTURE_CUBE_MAP, map);
-            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
             glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
@@ -778,6 +716,25 @@ void Renderer::CreateDebugBuffer() {
 }
 
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+// A mat4 for each instance, as `@location(5..8)`.
+static const std::vector<GpuVertexAttr> INSTANCE_ATTRS = {
+    { WGPUVertexFormat_Float32x4, 0, 5 },
+    { WGPUVertexFormat_Float32x4, 16, 6 },
+    { WGPUVertexFormat_Float32x4, 32, 7 },
+    { WGPUVertexFormat_Float32x4, 48, 8 },
+};
+
+// The geometry of a mesh, or nullptr when there is nothing to draw yet.
+static const GPUBuffer* GetGPUBuffer(GraphicsSubsystem* ctx, const Mesh* mesh) {
+    if (!mesh->UsesRenderMesh()) return nullptr;
+    const auto* buf = static_cast<const GPUBuffer*>(ctx->GetRenderMesh(mesh->GetRenderMeshHandle()));
+    return buf && buf->IsInitialized() && buf->GetVertexCount() > 0 ? buf : nullptr;
+}
+
+static void DrawInstances(const GPUBuffer& geometry, CommandEncoder* enc, const RenderList::Batch& batch) {
+    geometry.DrawWith(InstanceBuffer::Of(*batch.places).GetGPU(), batch.first, batch.count, enc);
+}
+
 ShadowPass::~ShadowPass() {
     if (_uniformBG) wgpuBindGroupRelease(_uniformBG);
     if (_uniformBGL) wgpuBindGroupLayoutRelease(_uniformBGL);
@@ -792,6 +749,10 @@ ShadowPass::~ShadowPass() {
     if (_drawUniformBuf) wgpuBufferRelease(_drawUniformBuf);
     if (_shadowView) wgpuTextureViewRelease(_shadowView);
     if (_shadowTex) wgpuTextureRelease(_shadowTex);
+    for (WGPUTextureView face : _lampFaces)
+        if (face) wgpuTextureViewRelease(face);
+    if (_lampView) wgpuTextureViewRelease(_lampView);
+    if (_lampTex) wgpuTextureRelease(_lampTex);
 }
 
 void ShadowPass::_initGPU(WGPUDevice device, WGPUQueue queue) {
@@ -800,7 +761,7 @@ void ShadowPass::_initGPU(WGPUDevice device, WGPUQueue queue) {
 
     {
         WGPUBufferDescriptor d{};
-        d.size = SHADOW_FRAME_UNIFORM_SIZE;
+        d.size = SHADOW_VIEWS * SHADOW_DRAW_SLOT_STRIDE;
         d.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
         _frameUniformBuf = wgpuDeviceCreateBuffer(device, &d);
     }
@@ -814,16 +775,31 @@ void ShadowPass::_initGPU(WGPUDevice device, WGPUQueue queue) {
         d.sampleCount = 1;
         _shadowTex = wgpuDeviceCreateTexture(device, &d);
         _shadowView = wgpuTextureCreateView(_shadowTex, nullptr);
+
+        static_assert(MAX_OMNI_LIGHTS == 1, "one cube for the one light the shaders look up");
+        d.size = { SHADOW_W, SHADOW_H, 6 };
+        _lampTex = wgpuDeviceCreateTexture(device, &d);
+        WGPUTextureViewDescriptor v{};
+        v.format = WGPUTextureFormat_Depth32Float;
+        v.mipLevelCount = 1;
+        v.aspect = WGPUTextureAspect_All;
+        v.dimension = WGPUTextureViewDimension_Cube;
+        v.arrayLayerCount = 6;
+        _lampView = wgpuTextureCreateView(_lampTex, &v);
+        v.dimension = WGPUTextureViewDimension_2D;
+        v.arrayLayerCount = 1;
+        for (uint32_t face = 0; face < 6; ++face) {
+            v.baseArrayLayer = face;
+            _lampFaces[face] = wgpuTextureCreateView(_lampTex, &v);
+        }
     }
 
     // Vertex layout: only position (offset 0) from the 56-byte Standard format.
     auto p = GpuPipelineBuilder(device)
                  .wgsl(SHADOW_WGSL)
-                 .bgl(
-                     { gpuUniform(0, wgsl_stage::vert, SHADOW_FRAME_UNIFORM_SIZE),
-                       gpuDynUniform(1, wgsl_stage::vert, SHADOW_DRAW_UNIFORM_SIZE) }
-                 )
+                 .bgl({ gpuDynUniform(0, wgsl_stage::vert, SHADOW_FRAME_UNIFORM_SIZE) })
                  .vertex(56, { { WGPUVertexFormat_Float32x3, 0, 0 } })
+                 .instance(sizeof(glm::mat4), INSTANCE_ATTRS)
                  .depth(true, WGPUCompareFunction_Less)
                  .depthOnly()
                  // Front-face culling like classic shadow mapping would change peter-
@@ -832,17 +808,20 @@ void ShadowPass::_initGPU(WGPUDevice device, WGPUQueue queue) {
                  .build();
     _pipeline = p.pipeline;
     _uniformBGL = p.bgl(0);
+    _uniformBG =
+        GpuBindGroupBuilder(_gpuDevice, _uniformBGL).buffer(0, _frameUniformBuf, SHADOW_FRAME_UNIFORM_SIZE).build();
 
-    // VAT caster pipeline: same depth-only target, wider draw slot (adds
-    // vatParams) and a group 1 for the animation's position texture.
+    // VAT caster pipeline: same depth-only target, a draw slot for vatParams
+    // and a group 1 for the animation's position texture.
     auto vp = GpuPipelineBuilder(device)
                   .wgsl(SHADOW_VAT_WGSL)
                   .bgl(
-                      { gpuUniform(0, wgsl_stage::vert, SHADOW_FRAME_UNIFORM_SIZE),
+                      { gpuDynUniform(0, wgsl_stage::vert, SHADOW_FRAME_UNIFORM_SIZE),
                         gpuDynUniform(1, wgsl_stage::vert, SHADOW_VAT_DRAW_UNIFORM_SIZE) }
                   )
                   .bgl({ gpuUnfilterableTexture(0, wgsl_stage::vert) })
                   .vertex(56, { { WGPUVertexFormat_Float32x3, 0, 0 } })
+                  .instance(sizeof(glm::mat4), INSTANCE_ATTRS)
                   .depth(true, WGPUCompareFunction_Less)
                   .depthOnly()
                   .build();
@@ -874,10 +853,6 @@ void ShadowPass::_ensureDrawCapacity(uint32_t drawCount) {
         wgpuBufferRelease(_drawUniformBuf);
         _drawUniformBuf = nullptr;
     }
-    if (_uniformBG) {
-        wgpuBindGroupRelease(_uniformBG);
-        _uniformBG = nullptr;
-    }
     if (_vatUniformBG) {
         wgpuBindGroupRelease(_vatUniformBG);
         _vatUniformBG = nullptr;
@@ -889,18 +864,18 @@ void ShadowPass::_ensureDrawCapacity(uint32_t drawCount) {
     _drawUniformBuf = wgpuDeviceCreateBuffer(_gpuDevice, &d);
     _drawSlotCapacity = newCapacity;
 
-    _uniformBG = GpuBindGroupBuilder(_gpuDevice, _uniformBGL)
-                     .buffer(0, _frameUniformBuf, SHADOW_FRAME_UNIFORM_SIZE)
-                     .buffer(1, _drawUniformBuf, SHADOW_DRAW_UNIFORM_SIZE)
-                     .build();
-    // VAT casters read the same buffer through a wider (model + vatParams) draw
-    // binding; slots are 256-byte strided so the extra 16 bytes fit.
     _vatUniformBG = GpuBindGroupBuilder(_gpuDevice, _vatUniformBGL)
                         .buffer(0, _frameUniformBuf, SHADOW_FRAME_UNIFORM_SIZE)
                         .buffer(1, _drawUniformBuf, SHADOW_VAT_DRAW_UNIFORM_SIZE)
                         .build();
 }
 #endif// AE_USE_WEBGPU && __EMSCRIPTEN__
+
+bool ShadowPass::Drawn::Update(uint32_t mapsBirth, uint64_t casters, const glm::mat4& light) {
+    if (isValid && this->mapsBirth == mapsBirth && this->casters == casters && this->light == light) return false;
+    *this = { true, mapsBirth, casters, light };
+    return true;
+}
 
 void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
@@ -909,49 +884,13 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         if (!dev) return;
         if (!_pipeline) _initGPU(dev, GfxFactory::GetWebGPUQueue());
 
-        // Collect casters: PRIM meshes from both queues, same as the GL path.
-        // vatMat is non-null (with a ready clip) for VAT casters, which use the
-        // displacing depth pipeline so their shadow matches the animation.
-        struct DrawItem {
-            Buffer* buf;
-            glm::mat4 model;
-            VATMaterial* vatMat;
-        };
-        std::vector<DrawItem> draws;
-        auto collect = [&](const std::vector<Renderer::SortableCommand>& queue) {
-            for (const auto& sortable : queue) {
-                const auto& cmd = sortable.cmd;
-                Mesh* mesh = AssetManager::Get().GetMeshPtr(cmd.mesh);
-                if (!mesh || mesh->type != MeshType::PRIM) continue;
-                if (!mesh->UsesRenderMesh()) continue;
-                Buffer* buf = ctx->GetRenderMesh(mesh->GetRenderMeshHandle());
-                if (!buf || !buf->IsInitialized() || buf->GetVertexCount() == 0) continue;
-                VATMaterial* vatMat = dynamic_cast<VATMaterial*>(ResolveMaterialOrFallback(EffectiveMaterial(cmd)));
-                // Instance spans have no HW-instanced WebGPU path yet, so a
-                // cloud casts shadow as one draw per blade/instance (correct,
-                // just not batched). Plain draws keep their single transform.
-                if (cmd.instances && cmd.instanceCount > 0) {
-                    for (uint32_t k = 0; k < cmd.instanceCount; ++k)
-                        draws.push_back({ buf, cmd.instances[k].modelMatrix, vatMat });
-                } else {
-                    draws.push_back({ buf, cmd.transform, vatMat });
-                }
-            }
-        };
-        collect(renderer.GetOpaqueQueue());
-        collect(renderer.GetTransparentQueue());
-        // Off-screen shadow casters (light-frustum-visible only). Concatenated
-        // last so their ordering doesn't perturb the visible-set drawing;
-        // ShadowPass has no depth-sort requirement.
-        collect(renderer.GetShadowOnlyQueue());
-
         // Light-space VP with the GL [-1,1] → WebGPU [0,1] NDC-z fixup baked
         // in; without it the ortho projection would clip half the depth range.
         // castShadow gates shadowing exactly like the GL path (pbr.frag's
         // main_light.cast_shadow uniform) — the engine's default light has
         // castShadow=false, so scenes without an explicit shadow light must
         // render fully lit, not self-shadowed.
-        auto* light = ctx->GetMainLight();
+        auto* light = ctx->GetShownLight();
         const bool shadowsOn = light && light->castShadow;
         glm::mat4 lightVP;
         if (shadowsOn) {
@@ -961,20 +900,65 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
             // "outside the frustum" → fully lit.
             lightVP = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 3.0f))
                       * glm::scale(glm::mat4(1.0f), glm::vec3(0.0f));
-            draws.clear();// nothing to render into the map
         }
         renderer.wgpuShadowLightVP = lightVP;
         renderer.wgpuShadowMapView = _shadowView;
+        renderer.wgpuLampShadowMapView = _lampView;
+
+        // vatMat is non-null (with a ready clip) for VAT casters, which use the
+        // displacing depth pipeline so their shadow matches the animation.
+        struct DrawItem {
+            const GPUBuffer* buf;
+            const RenderList::Batch* batch;
+            VATMaterial* vatMat;
+        };
+        std::vector<DrawItem> draws;
+        const auto addCasters = [&](RenderList::Viewer viewer) {
+            for (const auto& batch : ctx->renderList.GetCasters(viewer)) {
+                const GPUBuffer* buf = GetGPUBuffer(ctx, batch.look.mesh);
+                if (buf) draws.push_back({ buf, &batch, dynamic_cast<VATMaterial*>(batch.look.material) });
+            }
+        };
+        // One map to draw: into `view`, as the light sees it in its slot of the frame uniforms.
+        struct Map {
+            WGPUTextureView view;
+            uint32_t slot;
+            size_t firstDraw;
+            size_t lastDraw;
+        };
+        std::vector<Map> maps;
+        const auto addMap = [&](WGPUTextureView view, uint32_t slot, const glm::mat4& seen, size_t first, size_t last) {
+            wgpuQueueWriteBuffer(
+                _gpuQueue, _frameUniformBuf, slot * SHADOW_DRAW_SLOT_STRIDE, &seen, SHADOW_FRAME_UNIFORM_SIZE
+            );
+            maps.push_back({ view, slot, first, last });
+        };
+
+        if (_sun.Update(0, ctx->renderList.GetCasterVersion(RenderList::SUN), lightVP)) {
+            addCasters(RenderList::SUN);
+            addMap(_shadowView, 0, lightVP, 0, draws.size());
+        }
+        for (const LightView& lamp : ctx->GetShownPointLights()) {
+            if (!lamp.castShadow) continue;
+            const glm::mat4 firstFace = lamp.GetProjectionViewMatrix(0, GL_TEXTURE_CUBE_MAP_POSITIVE_X);
+            if (_lamps[0].Update(0, ctx->renderList.GetCasterVersion(RenderList::LAMP), firstFace)) {
+                const size_t first = draws.size();
+                addCasters(RenderList::LAMP);
+                // The faces are laid out for GL, whose first row is the bottom one.
+                const glm::mat4 flip = glm::scale(glm::mat4(1.0f), glm::vec3(1.0f, -1.0f, 1.0f));
+                for (uint32_t f = 0; f < 6; ++f) {
+                    const glm::mat4 seen = lamp.GetProjectionViewMatrix(0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f);
+                    addMap(_lampFaces[f], 1 + f, GpuProjectionZ01() * flip * seen, first, draws.size());
+                }
+            }
+            break;// the others throw none, as there is one map
+        }
+        if (maps.empty()) return;
 
         if (!draws.empty()) {
             _ensureDrawCapacity(static_cast<uint32_t>(draws.size()));
-            wgpuQueueWriteBuffer(_gpuQueue, _frameUniformBuf, 0, &lightVP, sizeof(lightVP));
             std::vector<uint8_t> drawData(draws.size() * SHADOW_DRAW_SLOT_STRIDE, 0);
             for (size_t i = 0; i < draws.size(); ++i) {
-                uint8_t* slot = drawData.data() + i * SHADOW_DRAW_SLOT_STRIDE;
-                std::memcpy(slot, &draws[i].model, sizeof(glm::mat4));
-                // vatParams (model + 64); harmless for non-VAT casters, which are
-                // drawn with the plain pipeline that never reads past model.
                 VATMaterial* vm = draws[i].vatMat;
                 VATClip* clip = vm ? vm->clip : nullptr;
                 bool ready = clip && clip->GetVertCount() > 0 && clip->GetFrameCount() > 0;
@@ -984,31 +968,31 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
                     vm ? vm->normalizedTime : 0.0f,
                     ready ? 1.0f : 0.0f
                 );
-                std::memcpy(slot + 64, &vatParams, sizeof(glm::vec4));
+                std::memcpy(drawData.data() + i * SHADOW_DRAW_SLOT_STRIDE, &vatParams, sizeof(glm::vec4));
             }
             wgpuQueueWriteBuffer(_gpuQueue, _drawUniformBuf, 0, drawData.data(), drawData.size());
         }
 
-        // Depth-only render pass; always runs (even with zero casters) so the
+        // Depth-only render passes; they run even with zero casters so the
         // map is cleared to 1.0 = "no occluders" and ForwardOpaquePass can
         // sample it unconditionally.
         auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
-        WGPURenderPassDepthStencilAttachment depthAttach{};
-        depthAttach.view = _shadowView;
-        depthAttach.depthLoadOp = WGPULoadOp_Clear;
-        depthAttach.depthStoreOp = WGPUStoreOp_Store;
-        depthAttach.depthClearValue = 1.0f;
-        WGPURenderPassDescriptor passDesc{};
-        passDesc.colorAttachmentCount = 0;
-        passDesc.depthStencilAttachment = &depthAttach;
-        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(gpuEnc->encoder, &passDesc);
+        for (const Map& map : maps) {
+            WGPURenderPassDepthStencilAttachment depthAttach{};
+            depthAttach.view = map.view;
+            depthAttach.depthLoadOp = WGPULoadOp_Clear;
+            depthAttach.depthStoreOp = WGPUStoreOp_Store;
+            depthAttach.depthClearValue = 1.0f;
+            WGPURenderPassDescriptor passDesc{};
+            passDesc.colorAttachmentCount = 0;
+            passDesc.depthStencilAttachment = &depthAttach;
+            WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(gpuEnc->encoder, &passDesc);
 
-        if (!draws.empty()) {
             GPUCommandEncoder shadowEnc;
             shadowEnc.encoder = gpuEnc->encoder;
             shadowEnc.pass = pass;
             WGPURenderPipeline boundPipeline = nullptr;
-            for (size_t i = 0; i < draws.size(); ++i) {
+            for (size_t i = map.firstDraw; i < map.lastDraw; ++i) {
                 VATMaterial* vm = draws[i].vatMat;
                 VATClip* clip = vm ? vm->clip : nullptr;
                 bool ready = clip && clip->GetVertCount() > 0 && clip->GetFrameCount() > 0;
@@ -1021,216 +1005,102 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
                     wgpuRenderPassEncoderSetPipeline(pass, want);
                 }
 
-                uint32_t dynamicOffset = static_cast<uint32_t>(i * SHADOW_DRAW_SLOT_STRIDE);
-                wgpuRenderPassEncoderSetBindGroup(pass, 0, ready ? _vatUniformBG : _uniformBG, 1, &dynamicOffset);
-                if (ready) wgpuRenderPassEncoderSetBindGroup(pass, 1, vatBG, 0, nullptr);
-                draws[i].buf->Draw(&shadowEnc, PrimitiveTopology::Triangles);
+                const uint32_t offsets[] = { map.slot * SHADOW_DRAW_SLOT_STRIDE,
+                                             static_cast<uint32_t>(i * SHADOW_DRAW_SLOT_STRIDE) };
+                if (ready) {
+                    wgpuRenderPassEncoderSetBindGroup(pass, 0, _vatUniformBG, 2, offsets);
+                    wgpuRenderPassEncoderSetBindGroup(pass, 1, vatBG, 0, nullptr);
+                } else {
+                    wgpuRenderPassEncoderSetBindGroup(pass, 0, _uniformBG, 1, offsets);
+                }
+                DrawInstances(*draws[i].buf, &shadowEnc, *draws[i].batch);
             }
+            wgpuRenderPassEncoderEnd(pass);
+            wgpuRenderPassEncoderRelease(pass);
         }
-        wgpuRenderPassEncoderEnd(pass);
-        wgpuRenderPassEncoderRelease(pass);
         return;
     }
 #endif
     ZoneScopedN("ShadowPass");
     AE_GL_PROBE(renderer, "Shadow pass: entry");
-    glViewport(0, 0, SHADOW_W, SHADOW_H);
+
+    // Draws the casters into the bound map. `setFrame` gives a shader what does not
+    // depend on the caster.
+    const auto drawCasters = [&](const std::vector<RenderList::Batch>& casters,
+                                 const char* shaderName,
+                                 const char* vatShaderName,
+                                 const auto& setFrame) {
+        glViewport(0, 0, SHADOW_W, SHADOW_H);
 #if !defined(__EMSCRIPTEN__) && !defined(ANDROID) && !(defined(__APPLE__) && TARGET_OS_IOS)
-    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+#else
+        GLenum drawBuffers[] = { GL_NONE };
+        glDrawBuffers(1, drawBuffers);
 #endif
-
-    // Combine queues for shadow casting. GetShadowOnlyQueue holds casters that
-    // failed the camera frustum test but survive the light frustum — without
-    // this concat they'd stop shadowing the moment they left the view.
-    // TODO: Filter out objects that don't cast shadows
-    std::vector<Renderer::SortableCommand> shadowCasters;
-    for (auto& cmd : renderer.GetOpaqueQueue())
-        shadowCasters.push_back(cmd);
-    for (auto& cmd : renderer.GetTransparentQueue())
-        shadowCasters.push_back(cmd);
-    for (auto& cmd : renderer.GetShadowOnlyQueue())
-        shadowCasters.push_back(cmd);
-
-    // Batching for shadow casters
-    std::vector<RenderBatch> batches;
-    if (!shadowCasters.empty()) {
-        batches = BuildBatches(shadowCasters);
-    }
-
-    // 1. Render shadow map for directional light
-    glBindFramebuffer(GL_FRAMEBUFFER, renderer.gl.shadowFBO);
-
-    auto mainLight = ctx->GetMainLight();
-
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, renderer.gl.uniShadowMaps[0], 0);
-#if defined(__EMSCRIPTEN__) || defined(ANDROID) || (defined(__APPLE__) && TARGET_OS_IOS)
-    GLenum drawBuffers[] = { GL_NONE };
-    glDrawBuffers(1, drawBuffers);
-#endif
-    glClear(GL_DEPTH_BUFFER_BIT);
-    const glm::mat4 lightPV = mainLight->GetProjectionMatrix(0) * mainLight->GetViewMatrix();
-    auto depthShader = ctx->GetShader("depth");
-    depthShader->Activate();
-    depthShader->SetUniform(std::string("ProjectionView"), lightPV);
-
-    for (const auto& batch : batches) {
-        Mesh* mesh = AssetManager::Get().GetMeshPtr(batch.mesh);
-        const auto& instances = batch.instances;// NOTES: no need to check for empty instances here, as we only add
-                                                // batches with instances (and OpenGL will handle 0 instances whatever)
-
-        if (!mesh || !mesh->initialized) throw std::runtime_error(fmt::format("Mesh uninitialized!"));
-
-        Material* material = ResolveMaterialOrFallback(batch.material);
-
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LESS);
+        glClear(GL_DEPTH_BUFFER_BIT);
 
-        if (material->renderState.cull != CullMode::None) {
-            glCullFace(material->renderState.cull == CullMode::Front ? GL_FRONT : GL_BACK);
-            glEnable(GL_CULL_FACE);
-        } else {
-            glDisable(GL_CULL_FACE);
-        }
-
-        if (mesh->type == MeshType::PRIM) {
+        ShaderProgram* plain = ctx->GetShader(shaderName);
+        plain->Activate();
+        setFrame(plain);
+        ShaderProgram* active = plain;
+        for (const auto& batch : casters) {
+            SetCulling(*batch.look.material);
             // VAT casters displace in a dedicated depth shader so their shadow
-            // tracks the animation; every other mesh keeps the plain "depth"
-            // path untouched. The per-program ProjectionView persists across
-            // Activate(), so non-VAT batches need no re-set.
-            VATMaterial* vatMat = dynamic_cast<VATMaterial*>(material);
-            ShaderProgram* active = depthShader;
-            if (vatMat) {
-                active = ctx->GetShader("vat_depth");
+            // tracks the animation.
+            if (auto* vatMat = dynamic_cast<VATMaterial*>(batch.look.material)) {
+                active = ctx->GetShader(vatShaderName);
                 active->Activate();
-                active->SetUniform(std::string("ProjectionView"), lightPV);
+                setFrame(active);
                 BindVATDepthUniforms(active, vatMat);
-            } else {
-                depthShader->Activate();
+            } else if (active != plain) {
+                active = plain;
+                active->Activate();
             }
-
-            glBindVertexArray(mesh->vao);
-
-#if defined(__EMSCRIPTEN__) || defined(ANDROID) || (defined(__APPLE__) && TARGET_OS_IOS)
-            // WebGL 2.0 Fallback: Non-instanced draw calls using World uniform
-            for (const auto& inst : instances) {
-                active->SetUniform(std::string("World"), inst.modelMatrix);
-                glDrawElements(
-                    GetGLPrimitiveType(material->renderState.topology), mesh->triCount * 3, GL_UNSIGNED_SHORT, 0
-                );
-            }
-#else
-            // Upload ALL instances for this batch once
-            glBindBuffer(GL_ARRAY_BUFFER, mesh->ibo);
-            glBufferData(GL_ARRAY_BUFFER, instances.size() * sizeof(InstanceData), instances.data(), GL_DYNAMIC_DRAW);
-
-            // Instanced Draw
-            glDrawElementsInstanced(
-                GetGLPrimitiveType(material->renderState.topology),
-                mesh->triCount * 3,
-                GL_UNSIGNED_SHORT,
-                nullptr,
-                instances.size()
-            );
-#endif
+            DrawInstances(batch);
         }
-        glBindVertexArray(0);
-    }
+    };
 
-    glBindFramebuffer(GL_FRAMEBUFFER, renderer.gl.finalFBO);
+    // 1. Render shadow map for directional light. Nothing looks at it when that light
+    // throws no shadows.
+    const LightView* mainLight = ctx->GetShownLight();
+    const glm::mat4 lightPV = mainLight->GetProjectionViewMatrix(0);
+    if (mainLight->castShadow
+        && _sun.Update(renderer.gl.shadowMapsBirth, ctx->renderList.GetCasterVersion(RenderList::SUN), lightPV)) {
+        glBindFramebuffer(GL_FRAMEBUFFER, renderer.gl.shadowFBO);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, renderer.gl.uniShadowMaps[0], 0);
+        drawCasters(ctx->renderList.GetCasters(RenderList::SUN), "depth", "vat_depth", [&](ShaderProgram* shader) {
+            shader->SetUniform(std::string("ProjectionView"), lightPV);
+        });
+    }
 
     // 2. Render shadow maps for point lights
-    if (ctx->pointLights.size() == 0) {
-        return;
-    }
+    int lampCount = 0;
+    for (const LightView& light : ctx->GetShownPointLights()) {
+        if (!light.castShadow) continue;
+        if (lampCount >= MAX_OMNI_LIGHTS) break;
+        const int lamp = lampCount++;
+        const glm::mat4 firstFace = light.GetProjectionViewMatrix(0, GL_TEXTURE_CUBE_MAP_POSITIVE_X);
+        if (!_lamps[lamp].Update(
+                renderer.gl.shadowMapsBirth, ctx->renderList.GetCasterVersion(RenderList::LAMP), firstFace
+            ))
+            continue;
 
-    auto depthCubemapShader = ctx->GetShader("depth_cubemap");
-    depthCubemapShader->Activate();
-    int auxShadows = 0;
-    for (int i = 0; i < ctx->pointLights.size(); ++i) {
-        LightComponent* l = ctx->pointLights[i];
-        if (!l->castShadow) continue;
-        if (auxShadows++ >= MAX_OMNI_LIGHTS) break;
-
+        glBindFramebuffer(GL_FRAMEBUFFER, renderer.gl.shadowFBO);
         for (int f = 0; f < 6; ++f) {
-            GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + f;
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, face, renderer.gl.omniShadowMaps[i], 0);
-#if defined(__EMSCRIPTEN__) || defined(ANDROID) || (defined(__APPLE__) && TARGET_OS_IOS)
-            GLenum drawBuffers[] = { GL_NONE };
-            glDrawBuffers(1, drawBuffers);
-#endif
-            glClear(GL_DEPTH_BUFFER_BIT);
-            const glm::mat4 facePV = l->GetProjectionMatrix(0) * l->GetViewMatrix(face);
-            // Re-activate before setting per-face uniforms: a VAT batch in the
-            // previous face may have left vat_depth_cubemap bound, and SetUniform
-            // applies to the active program.
-            depthCubemapShader->Activate();
-            depthCubemapShader->SetUniform(std::string("LightPosition"), l->GetPosition());
-            depthCubemapShader->SetUniform(std::string("ProjectionView"), facePV);
-
-            for (const auto& batch : batches) {
-                Mesh* mesh = AssetManager::Get().GetMeshPtr(batch.mesh);
-                const auto& instances = batch.instances;
-
-                if (!mesh || !mesh->initialized) throw std::runtime_error(fmt::format("Mesh uninitialized!"));
-
-                Material* material = ResolveMaterialOrFallback(batch.material);
-
-                glEnable(GL_DEPTH_TEST);
-                glDepthFunc(GL_LESS);
-
-                if (material->renderState.cull != CullMode::None) {
-                    glCullFace(material->renderState.cull == CullMode::Front ? GL_FRONT : GL_BACK);
-                    glEnable(GL_CULL_FACE);
-                } else {
-                    glDisable(GL_CULL_FACE);
+            const GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + f;
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, face, renderer.gl.omniShadowMaps[lamp], 0);
+            const glm::mat4 facePV = light.GetProjectionViewMatrix(0, face);
+            drawCasters(
+                ctx->renderList.GetCasters(RenderList::LAMP),
+                "depth_cubemap",
+                "vat_depth_cubemap",
+                [&](ShaderProgram* shader) {
+                    shader->SetUniform(std::string("LightPosition"), light.GetPosition());
+                    shader->SetUniform(std::string("ProjectionView"), facePV);
                 }
-
-                if (mesh->type == MeshType::PRIM) {
-                    // VAT casters use the displacing cubemap depth shader; other
-                    // meshes keep the plain "depth_cubemap" path. Per-program
-                    // uniforms don't carry across programs, so the VAT shader
-                    // gets its own LightPosition/ProjectionView set here.
-                    VATMaterial* vatMat = dynamic_cast<VATMaterial*>(material);
-                    ShaderProgram* active = depthCubemapShader;
-                    if (vatMat) {
-                        active = ctx->GetShader("vat_depth_cubemap");
-                        active->Activate();
-                        active->SetUniform(std::string("LightPosition"), l->GetPosition());
-                        active->SetUniform(std::string("ProjectionView"), facePV);
-                        BindVATDepthUniforms(active, vatMat);
-                    } else {
-                        depthCubemapShader->Activate();
-                    }
-
-                    glBindVertexArray(mesh->vao);
-
-#if defined(__EMSCRIPTEN__) || defined(ANDROID) || (defined(__APPLE__) && TARGET_OS_IOS)
-                    // WebGL 2.0 Fallback: Non-instanced draw calls using World uniform
-                    for (const auto& inst : instances) {
-                        active->SetUniform(std::string("World"), inst.modelMatrix);
-                        glDrawElements(
-                            GetGLPrimitiveType(material->renderState.topology), mesh->triCount * 3, GL_UNSIGNED_SHORT, 0
-                        );
-                    }
-#else
-                    // Upload ALL instances for this batch once
-                    glBindBuffer(GL_ARRAY_BUFFER, mesh->ibo);
-                    glBufferData(
-                        GL_ARRAY_BUFFER, instances.size() * sizeof(InstanceData), instances.data(), GL_DYNAMIC_DRAW
-                    );
-
-                    // Instanced Draw
-                    glDrawElementsInstanced(
-                        GetGLPrimitiveType(material->renderState.topology),
-                        mesh->triCount * 3,
-                        GL_UNSIGNED_SHORT,
-                        nullptr,
-                        instances.size()
-                    );
-#endif
-                }
-                glBindVertexArray(0);
-            }
+            );
         }
     }
 
@@ -1253,7 +1123,11 @@ ForwardOpaquePass::~ForwardOpaquePass() {
     if (_reflPipeline) wgpuRenderPipelineRelease(_reflPipeline);
     if (_frameUniformBuf) wgpuBufferRelease(_frameUniformBuf);
     if (_drawUniformBuf) wgpuBufferRelease(_drawUniformBuf);
+    for (auto& [ids, entry] : _materialBGs)
+        wgpuBindGroupRelease(entry.bg);
+    if (_materialBGL) wgpuBindGroupLayoutRelease(_materialBGL);
     if (_whiteTex) wgpuTextureRelease(_whiteTex);
+    if (_flatTex) wgpuTextureRelease(_flatTex);
     if (_sampler) wgpuSamplerRelease(_sampler);
     if (_shadowBG) wgpuBindGroupRelease(_shadowBG);
     if (_shadowBGL) wgpuBindGroupLayoutRelease(_shadowBGL);
@@ -1272,9 +1146,9 @@ void ForwardOpaquePass::_initGPU(
         d.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
         _frameUniformBuf = wgpuDeviceCreateBuffer(device, &d);
     }
-    // Pass-owned 1x1 white fallback texture — AssetManager::GetDefaultTextures()
-    // is GL-only, so meshes with no base map sample this instead.
-    {
+    // For what has no map when the app has loaded no default textures: white, and the
+    // normal map of a flat surface.
+    const auto createDot = [&](std::array<uint8_t, 4> color) {
         WGPUTextureDescriptor d{};
         d.size = { 1, 1, 1 };
         d.format = WGPUTextureFormat_RGBA8Unorm;
@@ -1282,17 +1156,19 @@ void ForwardOpaquePass::_initGPU(
         d.dimension = WGPUTextureDimension_2D;
         d.mipLevelCount = 1;
         d.sampleCount = 1;
-        _whiteTex = wgpuDeviceCreateTexture(device, &d);
-        const uint8_t white[4] = { 255, 255, 255, 255 };
+        WGPUTexture texture = wgpuDeviceCreateTexture(device, &d);
         WGPUTexelCopyTextureInfo dst{};
-        dst.texture = _whiteTex;
+        dst.texture = texture;
         dst.aspect = WGPUTextureAspect_All;
         WGPUTexelCopyBufferLayout layout{};
         layout.bytesPerRow = 4;
         layout.rowsPerImage = 1;
         WGPUExtent3D extent{ 1, 1, 1 };
-        wgpuQueueWriteTexture(queue, &dst, white, 4, &layout, &extent);
-    }
+        wgpuQueueWriteTexture(queue, &dst, color.data(), 4, &layout, &extent);
+        return texture;
+    };
+    _whiteTex = createDot({ 255, 255, 255, 255 });
+    _flatTex = createDot({ 128, 128, 255, 255 });
     {
         WGPUSamplerDescriptor d = gpuSamplerDesc();
         d.minFilter = WGPUFilterMode_Linear;
@@ -1310,28 +1186,22 @@ void ForwardOpaquePass::_initGPU(
     }
 
     // Standard Vertex (vertex.hpp): pos(vec3)@0, uv(vec2)@12, normal(vec3)@20,
-    // tangent(vec3)@32, bitangent(vec3)@44 — stride 56. Tangent/bitangent are
-    // unused by this simplified (no normal-mapping) shader but stay in the
-    // buffer layout since the underlying Buffer is shared with the GL path.
+    // tangent(vec3)@32, bitangent(vec3)@44 — stride 56.
+    const std::vector<GpuVertexAttr> STANDARD = { { WGPUVertexFormat_Float32x3, 0, 0 },
+                                                  { WGPUVertexFormat_Float32x2, 12, 1 },
+                                                  { WGPUVertexFormat_Float32x3, 20, 2 },
+                                                  { WGPUVertexFormat_Float32x3, 32, 3 },
+                                                  { WGPUVertexFormat_Float32x3, 44, 4 } };
     auto p = GpuPipelineBuilder(device)
                  .wgsl(FORWARD_OPAQUE_WGSL)
                  .bgl(
                      { gpuUniform(0, wgsl_stage::both, FWD_FRAME_UNIFORM_SIZE),
                        gpuDynUniform(1, wgsl_stage::both, FWD_DRAW_UNIFORM_SIZE) }
                  )
-                 // Group 1 must be vertex-visible too: the terrain pipeline borrows
-                 // this BGL and its vertex shader samples the heightmap for
-                 // displacement. Fragment-only visibility fails terrain pipeline
-                 // creation, and one invalid pipeline poisons the whole frame's
-                 // command buffer — nothing presents, black screen.
-                 .bgl({ gpuTexture(0, wgsl_stage::both), gpuSampler(1, wgsl_stage::both) })
-                 .bgl({ gpuDepthTexture(0), gpuCompareSampler(1) })
-                 .vertex(
-                     56,
-                     { { WGPUVertexFormat_Float32x3, 0, 0 },
-                       { WGPUVertexFormat_Float32x2, 12, 1 },
-                       { WGPUVertexFormat_Float32x3, 20, 2 } }
-                 )
+                 .bgl({ gpuSampler(0), gpuTexture(1), gpuTexture(2), gpuTexture(3), gpuTexture(4), gpuTexture(5) })
+                 .bgl({ gpuDepthTexture(0), gpuCompareSampler(1), gpuDepthTextureCube(2) })
+                 .vertex(56, STANDARD)
+                 .instance(sizeof(glm::mat4), INSTANCE_ATTRS)
                  .colorFormat(colorFormat)
                  .depth(true, WGPUCompareFunction_Less)
                  .cull(WGPUCullMode_Back)
@@ -1339,19 +1209,19 @@ void ForwardOpaquePass::_initGPU(
                  .build();
     _pipeline = p.pipeline;
     _uniformBGL = p.bgl(0);
-    _texBGL = p.bgl(1);
+    _materialBGL = p.bgl(1);
     _shadowBGL = p.bgl(2);
 
     // Terrain: the non-tessellated GLES/WebGL2 fallback (terrain_simple.vert +
-    // terrain.frag) ported to WGSL. Borrows the main pipeline's group 0/1
-    // layouts so the same _uniformBG (dynamic slot) and texture-BG cache
-    // serve both; group 1 binds the heightmap instead of a base map. Culling
+    // terrain.frag) ported to WGSL. Borrows the main pipeline's group 0 layout
+    // so the same _uniformBG (dynamic slot) serves both; group 1 binds the
+    // heightmap, which the vertex shader samples for displacement. Culling
     // is off: a displaced heightfield seen from below is a hole either way,
     // and this keeps the terrain visible regardless of patch winding.
     auto tp = GpuPipelineBuilder(device)
                   .wgsl(TERRAIN_WGSL)
                   .bgl(_uniformBGL)
-                  .bgl(_texBGL)
+                  .bgl({ gpuTexture(0, wgsl_stage::both), gpuSampler(1, wgsl_stage::both) })
                   .vertex(56, { { WGPUVertexFormat_Float32x3, 0, 0 }, { WGPUVertexFormat_Float32x2, 12, 1 } })
                   .colorFormat(colorFormat)
                   .depth(true, WGPUCompareFunction_Less)
@@ -1359,25 +1229,22 @@ void ForwardOpaquePass::_initGPU(
                   .multisample(sampleCount)
                   .build();
     _terrainPipeline = tp.pipeline;
+    _texBGL = tp.bgl(1);
 
     // VAT: forward shading with vertex displacement from the animation textures.
-    // Reuses group 0 (frame + dynamic draw slot), group 1 (base map), group 2
-    // (shadow map); group 3 adds the two rgba32float VAT textures, sampled with
+    // Reuses group 0 (frame + dynamic draw slot), group 1 (the material's maps), group 2
+    // (shadow maps); group 3 adds the two rgba32float VAT textures, sampled with
     // textureLoad (unfilterable, vertex-visible). Culling off — a soft-body clip
     // can invert winding as it deforms, and dropping back-faces would punch
     // holes; the depth test still resolves overlap correctly.
     auto vp = GpuPipelineBuilder(device)
                   .wgsl(VAT_WGSL)
                   .bgl(_uniformBGL)
-                  .bgl(_texBGL)
+                  .bgl(_materialBGL)
                   .bgl(_shadowBGL)
                   .bgl({ gpuUnfilterableTexture(0, wgsl_stage::vert), gpuUnfilterableTexture(1, wgsl_stage::vert) })
-                  .vertex(
-                      56,
-                      { { WGPUVertexFormat_Float32x3, 0, 0 },
-                        { WGPUVertexFormat_Float32x2, 12, 1 },
-                        { WGPUVertexFormat_Float32x3, 20, 2 } }
-                  )
+                  .vertex(56, STANDARD)
+                  .instance(sizeof(glm::mat4), INSTANCE_ATTRS)
                   .colorFormat(colorFormat)
                   .depth(true, WGPUCompareFunction_Less)
                   .cull(WGPUCullMode_None)
@@ -1387,19 +1254,16 @@ void ForwardOpaquePass::_initGPU(
     _vatBGL = vp.bgl(3);
 
     // Reflection variant of the PRIM pipeline: identical except cull=None, so
-    // mirrored (winding-reversed) geometry keeps all its surfaces. Borrows the
+    // mirrored (winding-reversed) geometry keeps all its surfaces, and
+    // materials that are seen from both sides. Borrows the
     // main pipeline's bind-group layouts.
     auto rp = GpuPipelineBuilder(device)
                   .wgsl(FORWARD_OPAQUE_WGSL)
                   .bgl(_uniformBGL)
-                  .bgl(_texBGL)
+                  .bgl(_materialBGL)
                   .bgl(_shadowBGL)
-                  .vertex(
-                      56,
-                      { { WGPUVertexFormat_Float32x3, 0, 0 },
-                        { WGPUVertexFormat_Float32x2, 12, 1 },
-                        { WGPUVertexFormat_Float32x3, 20, 2 } }
-                  )
+                  .vertex(56, STANDARD)
+                  .instance(sizeof(glm::mat4), INSTANCE_ATTRS)
                   .colorFormat(colorFormat)
                   .depth(true, WGPUCompareFunction_Less)
                   .cull(WGPUCullMode_None)
@@ -1468,18 +1332,57 @@ WGPUBindGroup ForwardOpaquePass::_getOrCreateTexBG(uint32_t texID) {
     _texBGCache[texID] = { bg, rawTex };
     return bg;
 }
+
+WGPUBindGroup ForwardOpaquePass::_getMaterialBG(const Material* material) {
+    const auto* pbr = dynamic_cast<const PBRMaterial*>(material);
+    const std::array<TextureHandle, 5> handles = {
+        material ? material->baseMap : TextureHandle{},
+        material ? material->normalMap : TextureHandle{},
+        pbr ? pbr->aoMap : TextureHandle{},
+        pbr ? pbr->roughnessMap : TextureHandle{},
+        pbr ? pbr->metallicMap : TextureHandle{},
+    };
+    const auto& defaults = AssetManager::Get().GetDefaultTextures();
+    std::array<uint32_t, 5> ids{};
+    Maps maps{};
+    for (size_t i = 0; i < ids.size(); ++i) {
+        ids[i] = static_cast<uint32_t>(handles[i]);
+        if ((!handles[i].IsValid() || ids[i] == 0) && i < defaults.size()) ids[i] = static_cast<uint32_t>(defaults[i]);
+        // Looked up every time: an update can put another texture behind the same ID.
+        maps[i] = ids[i] ? GfxFactory::GetWGPUTexture(ids[i]) : nullptr;
+        if (!maps[i]) maps[i] = i == 1 ? _flatTex : _whiteTex;
+    }
+
+    auto it = _materialBGs.find(ids);
+    if (it != _materialBGs.end() && it->second.maps == maps) return it->second.bg;
+    if (it != _materialBGs.end()) {
+        wgpuBindGroupRelease(it->second.bg);
+    } else if (_materialBGs.size() >= 512) {
+        // Most are of textures that are gone. The ones still in use are made anew.
+        for (auto& [old, entry] : _materialBGs)
+            wgpuBindGroupRelease(entry.bg);
+        _materialBGs.clear();
+    }
+    auto builder = GpuBindGroupBuilder(_gpuDevice, _materialBGL);
+    builder.sampler(0, _sampler);
+    for (uint32_t i = 0; i < maps.size(); ++i)
+        builder.texture(1 + i, maps[i]);
+    WGPUBindGroup bg = builder.build();
+    _materialBGs[ids] = { bg, maps };
+    return bg;
+}
 #endif// AE_USE_WEBGPU && __EMSCRIPTEN__
 
 void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
-        const auto& gpuQueueCmds = renderer.GetOpaqueQueue();
-        if (gpuQueueCmds.empty()) return;
+        const auto& batches = ctx->renderList.GetOpaque();
+        if (batches.empty()) return;
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
-        LightComponent* light = ctx->GetMainLight();
+        const LightView* light = ctx->GetShownLight();
 
         ResolvedView rv = ResolveView(renderer, camera);
         if (!_pipeline) {
@@ -1490,16 +1393,15 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
         }
 
         struct DrawItem {
-            Buffer* buf;
-            glm::mat4 model;
+            const GPUBuffer* buf;
+            const RenderList::Batch* batch;
             Material* mat;
             MeshType type;
+            uint32_t instance;// of TERRAIN, which is drawn one at a time
         };
         std::vector<DrawItem> draws;
-        draws.reserve(gpuQueueCmds.size());
-        for (const auto& sortable : gpuQueueCmds) {
-            const auto& cmd = sortable.cmd;
-            Mesh* mesh = AssetManager::Get().GetMeshPtr(cmd.mesh);
+        draws.reserve(batches.size());
+        for (const auto& batch : batches) {
             // TERRAIN draws with the heightmap-displacement pipeline; VOXEL is
             // handled by VoxelChunkPass. GRASS is skipped pending a WGSL grass
             // pipeline — its blade + instance data already sit in an RHI
@@ -1507,20 +1409,13 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             // GpuPipelineBuilder::instance() can express the layout, so the
             // remaining work is the WGSL port of grass.vert/frag + a pipeline
             // in _initGPU wired here.
-            if (!mesh) continue;
-            if (mesh->type != MeshType::PRIM && mesh->type != MeshType::TERRAIN) continue;
-            if (!mesh->UsesRenderMesh()) continue;
-            Buffer* buf = ctx->GetRenderMesh(mesh->GetRenderMeshHandle());
-            if (!buf || !buf->IsInitialized() || buf->GetVertexCount() == 0) continue;
-            Material* effMat = ResolveMaterialOrFallback(EffectiveMaterial(cmd));
-            // No HW-instanced WebGPU path yet: expand an instance span into one
-            // draw per instance (each gets its own dynamic-offset uniform slot).
-            if (cmd.instances && cmd.instanceCount > 0) {
-                for (uint32_t k = 0; k < cmd.instanceCount; ++k)
-                    draws.push_back({ buf, cmd.instances[k].modelMatrix, effMat, mesh->type });
-            } else {
-                draws.push_back({ buf, cmd.transform, effMat, mesh->type });
-            }
+            const MeshType type = batch.look.mesh->type;
+            if (type != MeshType::PRIM && type != MeshType::TERRAIN) continue;
+            const GPUBuffer* buf = GetGPUBuffer(ctx, batch.look.mesh);
+            if (!buf) continue;
+            const uint32_t amount = type == MeshType::TERRAIN ? batch.count : 1;
+            for (uint32_t i = 0; i < amount; ++i)
+                draws.push_back({ buf, &batch, batch.look.material, type, i });
         }
         if (draws.empty()) return;
 
@@ -1539,6 +1434,11 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             glm::vec4 lightColor;
             glm::vec4 ambient;
             glm::vec4 clipPlane;
+            glm::vec4 pointCount;
+            struct {
+                glm::vec4 position;
+                glm::vec4 color;
+            } points[FWD_POINT_LIGHTS];
         } frameUniforms{
             viewProj,
             renderer.wgpuShadowLightVP,// published by ShadowPass earlier this frame
@@ -1547,7 +1447,20 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             glm::vec4(lightColor, 0.0f),
             glm::vec4(ambient, 0.0f),
             rv.clipPlane,
+            glm::vec4(0.0f),
+            {},
         };
+        static_assert(sizeof(frameUniforms) == FWD_FRAME_UNIFORM_SIZE);
+        const auto& lamps = ctx->GetShownPointLights();
+        const size_t lampCount = std::min(lamps.size(), FWD_POINT_LIGHTS);
+        bool hasCaster = false;
+        for (size_t i = 0; i < lampCount; ++i) {
+            const bool isCaster = lamps[i].castShadow && !hasCaster;// ShadowPass has one map, for the first
+            hasCaster |= isCaster;
+            frameUniforms.points[i] = { glm::vec4(lamps[i].GetPosition(), isCaster ? 1.0f : 0.0f),
+                                        glm::vec4(lamps[i].diffuse * lamps[i].intensity, 0.0f) };
+        }
+        frameUniforms.pointCount.x = static_cast<float>(lampCount);
         wgpuQueueWriteBuffer(_gpuQueue, _frameUniformBuf, 0, &frameUniforms, sizeof(frameUniforms));
 
         // Shadow map bind group — rebuilt only when ShadowPass publishes a
@@ -1558,19 +1471,20 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             _shadowBG = GpuBindGroupBuilder(_gpuDevice, _shadowBGL)
                             .textureView(0, renderer.wgpuShadowMapView)
                             .sampler(1, _shadowSampler)
+                            .textureView(2, renderer.wgpuLampShadowMapView)
                             .build();
             _shadowBGSource = renderer.wgpuShadowMapView;
         }
 
-        // Pack every draw's per-instance data into its own dynamic-offset slot
+        // Pack every draw's material into its own dynamic-offset slot
         // and upload in a single call (see VOXEL_WGSL's comment).
         std::vector<uint8_t> drawData(draws.size() * FWD_DRAW_SLOT_STRIDE, 0);
         for (size_t i = 0; i < draws.size(); ++i) {
             Material* mat = draws[i].mat;
             uint8_t* slot = drawData.data() + i * FWD_DRAW_SLOT_STRIDE;
-            std::memcpy(slot, &draws[i].model, sizeof(glm::mat4));
 
             if (draws[i].type == MeshType::TERRAIN) {
+                std::memcpy(slot, &draws[i].batch->Place(draws[i].instance), sizeof(glm::mat4));
                 // TERRAIN_WGSL's DrawUniforms: model + (height_scale,
                 // world_size, palette_index, unused) at offset 64.
                 auto* tm = dynamic_cast<TerrainMaterial*>(mat);
@@ -1585,21 +1499,12 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             }
 
             glm::vec3 diffuse = mat ? mat->diffuse : glm::vec3(0.55f);
-            // The WGSL deferred fs shades PBR (Cook-Torrance from roughness/metallic);
-            // these specular/ambient/shininess slots are packed but unread, so the
-            // legacy defaults are fine now that the Phong terms live on BlinnPhongMaterial.
-            auto* bpMat = dynamic_cast<BlinnPhongMaterial*>(mat);
-            glm::vec3 specular = bpMat ? bpMat->specular : glm::vec3(0.7f);
-            glm::vec3 matAmbient = bpMat ? bpMat->ambient : glm::vec3(0.0f);
+            auto* pbr = dynamic_cast<PBRMaterial*>(mat);
+            glm::vec4 d4(diffuse, 0.0f);
+            glm::vec4 s4(pbr ? pbr->roughnessFactor : 1.0f, pbr ? pbr->metallicFactor : 0.0f, 0.0f, 0.0f);
+            std::memcpy(slot, &d4, sizeof(glm::vec4));
+            std::memcpy(slot + 16, &s4, sizeof(glm::vec4));
 
-            glm::vec4 d4(diffuse, 0.0f), s4(specular, 0.0f), a4(matAmbient, 0.0f);
-            std::memcpy(slot + 64, &d4, sizeof(glm::vec4));
-            std::memcpy(slot + 80, &s4, sizeof(glm::vec4));
-            std::memcpy(slot + 96, &a4, sizeof(glm::vec4));
-
-            // Offset 112 is shininess for the standard pipeline (ignored by the
-            // fs) and vatParams for VAT_WGSL. Writing vatParams for VAT materials
-            // makes the VAT pipeline animate; the standard pipeline ignores it.
             if (auto* vatMat = dynamic_cast<VATMaterial*>(mat)) {
                 VATClip* clip = vatMat->clip;
                 bool ready = clip && clip->GetVertCount() > 0 && clip->GetFrameCount() > 0;
@@ -1609,27 +1514,18 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
                     vatMat->normalizedTime,
                     ready ? 1.0f : 0.0f
                 );
-                std::memcpy(slot + 112, &vatParams, sizeof(glm::vec4));
-            } else {
-                glm::vec4 sh4(bpMat ? bpMat->shininess : 0.25f, 0.0f, 0.0f, 0.0f);
-                std::memcpy(slot + 112, &sh4, sizeof(glm::vec4));
+                std::memcpy(slot + 32, &vatParams, sizeof(glm::vec4));
             }
         }
         wgpuQueueWriteBuffer(_gpuQueue, _drawUniformBuf, 0, drawData.data(), drawData.size());
 
         auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
-        // Materials without a base map fall back to the default diffuse
-        // texture (checkerboard), matching what the GL path binds via
-        // AssetManager::GetDefaultTextures(); plain white is the last resort.
-        const auto& defaults = AssetManager::Get().GetDefaultTextures();
-        uint32_t defaultDiffuse = defaults.empty() ? 0 : static_cast<uint32_t>(defaults[0]);
 
         // Mirrored (reflection) view reverses winding, so non-VAT PRIM draws use
-        // the cull=None variant; terrain and VAT already cull None. VAT is
+        // the cull=None variant, as do materials that are seen from both sides;
+        // terrain and VAT already cull None. VAT is
         // selected per draw (it needs group 3), so the pipeline is chosen inside
         // the loop rather than once up front.
-        WGPURenderPipeline primPipeline = rv.flipCull ? _reflPipeline : _pipeline;
-
         rv.target->Begin(enc);
         WGPURenderPipeline boundPipeline = nullptr;
         for (size_t i = 0; i < draws.size(); ++i) {
@@ -1646,22 +1542,22 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
 
             WGPURenderPipeline want = draws[i].type == MeshType::TERRAIN ? _terrainPipeline
                                       : vatReady                         ? _vatPipeline
-                                                                         : primPipeline;
+                                      : rv.flipCull || (mat && mat->renderState.cull == CullMode::None) ? _reflPipeline
+                                                                                                        : _pipeline;
             if (want != boundPipeline) {
                 boundPipeline = want;
                 wgpuRenderPassEncoderSetPipeline(gpuEnc->pass, want);
             }
 
-            uint32_t texID;
+            WGPUBindGroup texBG;
             if (draws[i].type == MeshType::TERRAIN) {
                 // Group 1 carries the heightmap; an invalid handle falls back
                 // to the white sentinel (flat terrain at full height).
                 auto* tm = dynamic_cast<TerrainMaterial*>(mat);
-                texID = (tm && tm->heightMap.IsValid()) ? tm->heightMap.id : 0;
+                texBG = _getOrCreateTexBG((tm && tm->heightMap.IsValid()) ? tm->heightMap.id : 0);
             } else {
-                texID = (mat && mat->baseMap.IsValid()) ? mat->baseMap.id : defaultDiffuse;
+                texBG = _getMaterialBG(mat);
             }
-            WGPUBindGroup texBG = _getOrCreateTexBG(texID);
 
             uint32_t dynamicOffset = static_cast<uint32_t>(i * FWD_DRAW_SLOT_STRIDE);
             wgpuRenderPassEncoderSetBindGroup(gpuEnc->pass, 0, _uniformBG, 1, &dynamicOffset);
@@ -1671,7 +1567,10 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             wgpuRenderPassEncoderSetBindGroup(gpuEnc->pass, 2, _shadowBG, 0, nullptr);
             // Group 3 (VAT textures) is required by — and only by — _vatPipeline.
             if (vatReady) wgpuRenderPassEncoderSetBindGroup(gpuEnc->pass, 3, vatBG, 0, nullptr);
-            draws[i].buf->Draw(enc, PrimitiveTopology::Triangles);
+            if (draws[i].type == MeshType::TERRAIN)
+                draws[i].buf->Draw(enc, PrimitiveTopology::Triangles);
+            else
+                DrawInstances(*draws[i].buf, enc, *draws[i].batch);
         }
         rv.target->End();
         return;
@@ -1679,7 +1578,7 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
 #endif
     ZoneScopedN("ForwardOpaquePass");
     AE_GL_PROBE(renderer, "Opaque pass: entry");
-    ResolvedView rv = ResolveView(renderer, ctx->GetMainCamera());
+    ResolvedView rv = ResolveView(renderer, ctx->GetShownCamera());
     glViewport(0, 0, rv.target->GetWidth(), rv.target->GetHeight());
 
     glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLRenderTarget*>(rv.target)->GetNativeFBOID());
@@ -1697,7 +1596,7 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
     AE_GL_PROBE(renderer, "Opaque pass: after bind shadow maps");
     // Global static binding removed; textures are now dynamically bound per draw call
 
-    auto mainLight = ctx->GetMainLight();
+    auto mainLight = ctx->GetShownLight();
     glm::vec3 eyePos = rv.eye;
     glm::mat4 projectionView = rv.proj * rv.view;
 
@@ -1708,21 +1607,84 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
     auto terrainShader = ctx->GetShader("terrain");
     auto grassShader = ctx->GetShader("grass");
     auto colorShader = ctx->GetShader("color");
-    // 1. Batching Phase
-    std::vector<RenderBatch> batches;
 
-    if (!renderer.GetOpaqueQueue().empty()) {
-        batches = BuildBatches(renderer.GetOpaqueQueue());
-    }
+    const bool useEnv =
+        renderer.iblEnabled && renderer.environmentMap.IsValid() && static_cast<uint32_t>(renderer.environmentMap) != 0;
 
-    // 2. Drawing Phase
-    for (const auto& batch : batches) {
-        Mesh* mesh = AssetManager::Get().GetMeshPtr(batch.mesh);
-        const auto& instances = batch.instances;
+    // What a shader for PRIM meshes needs once, however many it draws.
+    std::vector<ShaderProgram*> preparedShaders;
+    const auto prepare = [&](ShaderProgram* shader) {
+        if (std::find(preparedShaders.begin(), preparedShaders.end(), shader) != preparedShaders.end()) return;
+        preparedShaders.push_back(shader);
+        shader->SetUniform(std::string("u_clipPlane"), rv.clipPlane);
+        shader->SetUniform(std::string("cam_pos"), eyePos);
+        shader->SetUniform(std::string("time"), 0);
+        shader->SetUniform(std::string("main_light.direction"), mainLight->direction);
+        shader->SetUniform(std::string("main_light.ambient"), mainLight->ambient);
+        shader->SetUniform(std::string("main_light.diffuse"), mainLight->diffuse);
+        shader->SetUniform(std::string("main_light.specular"), mainLight->specular);
+        shader->SetUniform(std::string("main_light.intensity"), mainLight->intensity);
+        shader->SetUniform(std::string("main_light.cast_shadow"), mainLight->castShadow ? 1 : 0);
+        shader->SetUniform(std::string("main_light.ProjectionView"), mainLight->GetProjectionViewMatrix(0));
+        // pbr.frag sizes aux_lights[MAX_NUM_AUX_LIGHTS] at 6 — clamp both the
+        // upload loop and the count so extra registered lights are dropped
+        // instead of spamming missing-uniform lookups.
+        const int auxCount = std::min(static_cast<int>(ctx->GetShownPointLights().size()), 6);
+        bool hasCaster = false;
+        for (int i = 0; i < auxCount; ++i) {
+            const LightView* l = &ctx->GetShownPointLights()[i];
+            const bool isCaster = l->castShadow && !hasCaster;// ShadowPass has one map, for the first
+            hasCaster |= isCaster;
+            shader->SetUniform(
+                std::string("aux_lights[") + std::to_string(i) + std::string("].position"), l->GetPosition()
+            );
+            shader->SetUniform(std::string("aux_lights[") + std::to_string(i) + std::string("].ambient"), l->ambient);
+            shader->SetUniform(std::string("aux_lights[") + std::to_string(i) + std::string("].diffuse"), l->diffuse);
+            shader->SetUniform(std::string("aux_lights[") + std::to_string(i) + std::string("].specular"), l->specular);
+            shader->SetUniform(
+                std::string("aux_lights[") + std::to_string(i) + std::string("].attenuation"), l->attenuation
+            );
+            shader->SetUniform(
+                std::string("aux_lights[") + std::to_string(i) + std::string("].intensity"), l->intensity
+            );
+            shader->SetUniform(
+                std::string("aux_lights[") + std::to_string(i) + std::string("].cast_shadow"), isCaster ? 1 : 0
+            );
+            for (int f = 0; f < 6; ++f) {
+                GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + f;
+                shader->SetUniform(
+                    std::string("aux_lights[") + std::to_string(i) + std::string("].ProjectionViews[")
+                        + std::to_string(f) + std::string("]"),
+                    l->GetProjectionViewMatrix(0, face)
+                );
+            }
+        }
+        shader->SetUniform(std::string("aux_light_count"), auxCount);
+        shader->SetUniform(std::string("shadow_map_unit"), 0);
+        shader->SetUniform(std::string("omni_shadow_map_unit"), static_cast<int>(UNI_SHADOW_MAP_COUNT));
+        shader->SetUniform(std::string("ProjectionView"), projectionView);
+        shader->SetUniform(std::string("base_map_unit"), 2);
+        shader->SetUniform(std::string("normal_map_unit"), 3);
+        shader->SetUniform(std::string("ao_map_unit"), 4);
+        shader->SetUniform(std::string("roughness_map_unit"), 5);
+        shader->SetUniform(std::string("metallic_map_unit"), 6);
 
-        if (!mesh || !mesh->initialized) throw std::runtime_error(fmt::format("Mesh uninitialized!"));
+        // Environment map for image-based lighting (Unit 7). Shares the
+        // equirect map that SkyboxPass draws; the PBR shader samples its mip
+        // chain as a cheap IBL prefilter. Invalid handle -> flat ambient,
+        // with a default texture bound so the sampler never points at an
+        // incomplete unit (Apple's GL driver logs "unit 7 ... unloadable,
+        // using zero texture" otherwise; u_useEnv=0 gates the sample).
+        shader->SetUniform(std::string("u_envMap"), 7);
+        shader->SetUniform(std::string("u_useEnv"), useEnv ? 1 : 0);
+        shader->SetUniform(std::string("u_envMaxLod"), renderer.environmentMaxLod);
+        shader->SetUniform(std::string("u_iblDiffuse"), renderer.iblDiffuseStrength);
+        shader->SetUniform(std::string("u_iblSpecular"), renderer.iblSpecularStrength);
+    };
 
-        Material* material = ResolveMaterialOrFallback(batch.material);
+    for (const auto& batch : ctx->renderList.GetOpaque()) {
+        Mesh* mesh = batch.look.mesh;
+        Material* material = batch.look.material;
 
         AE_GL_PROBE(renderer, fmt::format("Opaque pass: batch entry (type={})", static_cast<int>(mesh->type)));
 
@@ -1739,12 +1701,7 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
         // Mirrored (reflection) view reverses winding — disable culling so no
         // surface is wrongly removed (terrain is single-sided; a flipped
         // back-face cull would erase it from the reflection entirely).
-        if (rv.flipCull || material->renderState.cull == CullMode::None) {
-            glDisable(GL_CULL_FACE);
-        } else {
-            glCullFace(material->renderState.cull == CullMode::Front ? GL_FRONT : GL_BACK);
-            glEnable(GL_CULL_FACE);
-        }
+        SetCulling(*material, rv.flipCull);
 
         switch (mesh->type) {
 
@@ -1786,41 +1743,29 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             // valid 2D texture bound (default textures as fallback) so WebGL
             // never sees a sampler pointing at an incompatible unit.
             {
-                Material* mat = material;// resolved once at the top of this batch loop
-                const auto& defaults = assetManager.GetDefaultTextures();
-                auto bindTex2D = [&](int unit, TextureHandle tex, int defaultIdx) {
-                    glActiveTexture(GL_TEXTURE0 + unit);
-                    if (tex.IsValid() && static_cast<uint32_t>(tex) != 0)
-                        glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(tex));
-                    else if (defaults.size() > static_cast<size_t>(defaultIdx))
-                        glBindTexture(GL_TEXTURE_2D, defaults[defaultIdx]);
-                    else
-                        glBindTexture(GL_TEXTURE_2D, 0);
-                };
-
-                bindTex2D(2, mat->baseMap, 0);
+                BindTexture2D(2, material->baseMap, 0);
                 terrainShader->SetUniform(std::string("base_map_unit"), 2);
-                terrainShader->SetUniform(std::string("has_base_map"), mat->baseMap.IsValid() ? 1 : 0);
+                terrainShader->SetUniform(std::string("has_base_map"), material->baseMap.IsValid() ? 1 : 0);
 
-                bindTex2D(3, mat->normalMap, 1);
+                BindTexture2D(3, material->normalMap, 1);
                 terrainShader->SetUniform(std::string("normal_map_unit"), 3);
-                terrainShader->SetUniform(std::string("has_normal_map"), mat->normalMap.IsValid() ? 1 : 0);
+                terrainShader->SetUniform(std::string("has_normal_map"), material->normalMap.IsValid() ? 1 : 0);
 
                 TextureHandle aoMap = tm ? tm->aoMap : TextureHandle{};// aoMap is a PBRMaterial field
-                bindTex2D(4, aoMap, 2);
+                BindTexture2D(4, aoMap, 2);
                 terrainShader->SetUniform(std::string("ao_map_unit"), 4);
                 terrainShader->SetUniform(std::string("has_ao_map"), aoMap.IsValid() ? 1 : 0);
 
                 TextureHandle splat = tm ? tm->splatMap : TextureHandle{};
-                bindTex2D(5, splat, 0);
+                BindTexture2D(5, splat, 0);
                 terrainShader->SetUniform(std::string("splat_map_unit"), 5);
                 terrainShader->SetUniform(std::string("has_splat_map"), splat.IsValid() ? 1 : 0);
 
                 terrainShader->SetUniform(std::string("layer_count"), tm ? tm->layerCount : 0);
                 for (int i = 0; i < TerrainMaterial::MAX_LAYERS; ++i) {
                     const TerrainLayer* layer = (tm && i < tm->layerCount) ? &tm->layers[i] : nullptr;
-                    bindTex2D(8 + i, layer ? layer->albedoMap : TextureHandle{}, 0);
-                    bindTex2D(12 + i, layer ? layer->normalMap : TextureHandle{}, 1);
+                    BindTexture2D(8 + i, layer ? layer->albedoMap : TextureHandle{}, 0);
+                    BindTexture2D(12 + i, layer ? layer->normalMap : TextureHandle{}, 1);
                     terrainShader->SetUniform(fmt::format("layer{}_albedo_unit", i), 8 + i);
                     terrainShader->SetUniform(fmt::format("layer{}_normal_unit", i), 12 + i);
                     terrainShader->SetUniform(fmt::format("layer_tiling[{}]", i), layer ? layer->tiling : 1.0f);
@@ -1832,17 +1777,16 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
 
             terrainShader->SetUniform(std::string("ProjectionView"), projectionView);
 
-            // Terrain is usually a single instance, but we handle it in the batch loop
-            // Assuming terrain is not instanced for now or handled as single instance
-            terrainShader->SetUniform(std::string("World"), instances[0].modelMatrix);
-
             glBindVertexArray(mesh->vao);
             AE_GL_PROBE(renderer, "Opaque pass: TERRAIN after bind VAO");
+            for (uint32_t i = 0; i < batch.count; ++i) {
+                terrainShader->SetUniform(std::string("World"), batch.Place(i));
 #if !defined(__EMSCRIPTEN__) && !defined(ANDROID) && !(defined(__APPLE__) && TARGET_OS_IOS)
-            glDrawArrays(GL_PATCHES, 0, mesh->vertCount);
+                glDrawArrays(GL_PATCHES, 0, mesh->vertCount);
 #else
-            glDrawArrays(GL_TRIANGLES, 0, mesh->vertCount);
+                glDrawArrays(GL_TRIANGLES, 0, mesh->vertCount);
 #endif
+            }
             AE_GL_PROBE(renderer, "Opaque pass: TERRAIN after draw");
             glBindVertexArray(0);
             break;
@@ -1856,7 +1800,6 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             auto* gm = dynamic_cast<GrassMaterial*>(material);
             grassShader->Activate();
             grassShader->SetUniform(std::string("ProjectionView"), projectionView);
-            grassShader->SetUniform(std::string("World"), instances[0].modelMatrix);
             grassShader->SetUniform(std::string("cam_pos"), eyePos);
             grassShader->SetUniform(std::string("u_time"), renderer.frameTime);
             grassShader->SetUniform(std::string("u_wind_dir"), gm ? gm->windDir : glm::vec2(1.0f, 0.0f));
@@ -1877,7 +1820,10 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             // instances never uploaded) — nothing to draw.
             if (mesh->UsesRenderMesh()) {
                 if (Buffer* buf = ctx->GetRenderMesh(mesh->GetRenderMeshHandle())) {
-                    if (buf->GetInstanceCount() > 0) buf->Draw();
+                    for (uint32_t i = 0; i < batch.count && buf->GetInstanceCount() > 0; ++i) {
+                        grassShader->SetUniform(std::string("World"), batch.Place(i));
+                        buf->Draw();
+                    }
                 }
             }
             break;
@@ -1912,56 +1858,7 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             auto* blinnMat = dynamic_cast<BlinnPhongMaterial*>(material);
 
             meshShader->Activate();
-            meshShader->SetUniform(std::string("u_clipPlane"), rv.clipPlane);
-            meshShader->SetUniform(std::string("cam_pos"), eyePos);
-            meshShader->SetUniform(std::string("time"), 0);
-            meshShader->SetUniform(std::string("main_light.direction"), mainLight->direction);
-            meshShader->SetUniform(std::string("main_light.ambient"), mainLight->ambient);
-            meshShader->SetUniform(std::string("main_light.diffuse"), mainLight->diffuse);
-            meshShader->SetUniform(std::string("main_light.specular"), mainLight->specular);
-            meshShader->SetUniform(std::string("main_light.intensity"), mainLight->intensity);
-            meshShader->SetUniform(std::string("main_light.cast_shadow"), mainLight->castShadow ? 1 : 0);
-            meshShader->SetUniform(std::string("main_light.ProjectionView"), mainLight->GetProjectionViewMatrix(0));
-            // pbr.frag sizes aux_lights[MAX_NUM_AUX_LIGHTS] at 6 — clamp both the
-            // upload loop and the count so extra registered lights are dropped
-            // instead of spamming missing-uniform lookups.
-            const int auxCount = std::min(static_cast<int>(ctx->pointLights.size()), 6);
-            for (int i = 0; i < auxCount; ++i) {
-                LightComponent* l = ctx->pointLights[i];
-                meshShader->SetUniform(
-                    std::string("aux_lights[") + std::to_string(i) + std::string("].position"), l->GetPosition()
-                );
-                meshShader->SetUniform(
-                    std::string("aux_lights[") + std::to_string(i) + std::string("].ambient"), l->ambient
-                );
-                meshShader->SetUniform(
-                    std::string("aux_lights[") + std::to_string(i) + std::string("].diffuse"), l->diffuse
-                );
-                meshShader->SetUniform(
-                    std::string("aux_lights[") + std::to_string(i) + std::string("].specular"), l->specular
-                );
-                meshShader->SetUniform(
-                    std::string("aux_lights[") + std::to_string(i) + std::string("].attenuation"), l->attenuation
-                );
-                meshShader->SetUniform(
-                    std::string("aux_lights[") + std::to_string(i) + std::string("].intensity"), l->intensity
-                );
-                meshShader->SetUniform(
-                    std::string("aux_lights[") + std::to_string(i) + std::string("].cast_shadow"), l->castShadow ? 1 : 0
-                );
-                for (int f = 0; f < 6; ++f) {
-                    GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + f;
-                    meshShader->SetUniform(
-                        std::string("aux_lights[") + std::to_string(i) + std::string("].ProjectionViews[")
-                            + std::to_string(f) + std::string("]"),
-                        l->GetProjectionViewMatrix(0, face)
-                    );
-                }
-            }
-            meshShader->SetUniform(std::string("aux_light_count"), auxCount);
-            meshShader->SetUniform(std::string("shadow_map_unit"), 0);
-            meshShader->SetUniform(std::string("omni_shadow_map_unit"), static_cast<int>(UNI_SHADOW_MAP_COUNT));
-            meshShader->SetUniform(std::string("ProjectionView"), projectionView);
+            prepare(meshShader);
             // Surface parameters
             meshShader->SetUniform(std::string("surf_params.diffuse"), material->diffuse);
             // Blinn-Phong terms (only read by the shader when u_useBlinnPhong==1).
@@ -1975,88 +1872,16 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             meshShader->SetUniform(std::string("u_roughnessFactor"), pbrMat ? pbrMat->roughnessFactor : 1.0f);
             meshShader->SetUniform(std::string("u_metallicFactor"), pbrMat ? pbrMat->metallicFactor : 0.0f);
 
-            // Material textures - dynamically bound to Units 2-6
-            // Base Map (Unit 2)
-            glActiveTexture(GL_TEXTURE2);
-            TextureHandle baseMap = material->baseMap;
-            if (baseMap.IsValid() && static_cast<uint32_t>(baseMap) != 0) {
-                glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(baseMap));
-            } else if (assetManager.GetDefaultTextures().size() > 0) {
-                glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[0]);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, 0);
-            }
-            meshShader->SetUniform(std::string("base_map_unit"), 2);
-
-            // Normal Map (Unit 3)
-            glActiveTexture(GL_TEXTURE3);
-            TextureHandle normalMap = material->normalMap;
-            if (normalMap.IsValid() && static_cast<uint32_t>(normalMap) != 0) {
-                glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(normalMap));
-            } else if (assetManager.GetDefaultTextures().size() > 1) {
-                glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[1]);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, 0);
-            }
-            meshShader->SetUniform(std::string("normal_map_unit"), 3);
-
-            // AO Map (Unit 4) — PBRMaterial only.
-            glActiveTexture(GL_TEXTURE4);
-            TextureHandle aoMap = pbrMat ? pbrMat->aoMap : TextureHandle{};
-            if (aoMap.IsValid() && static_cast<uint32_t>(aoMap) != 0) {
-                glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(aoMap));
-            } else if (assetManager.GetDefaultTextures().size() > 2) {
-                glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[2]);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, 0);
-            }
-            meshShader->SetUniform(std::string("ao_map_unit"), 4);
-
-            // Roughness Map (Unit 5) — PBRMaterial only. glTF semantics: the
+            // Roughness, metallic and AO are PBRMaterial's only. glTF semantics: the
             // shader reads map*factor; a material with no map gets the default
             // (white = identity) texture so the factor stands alone.
-            glActiveTexture(GL_TEXTURE5);
-            TextureHandle roughnessMap = pbrMat ? pbrMat->roughnessMap : TextureHandle{};
-            if (roughnessMap.IsValid() && static_cast<uint32_t>(roughnessMap) != 0) {
-                glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(roughnessMap));
-            } else if (assetManager.GetDefaultTextures().size() > 3) {
-                glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[3]);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, 0);
-            }
-            meshShader->SetUniform(std::string("roughness_map_unit"), 5);
-
-            // Metallic Map (Unit 6) — same contract as the roughness map.
-            glActiveTexture(GL_TEXTURE6);
-            TextureHandle metallicMap = pbrMat ? pbrMat->metallicMap : TextureHandle{};
-            if (metallicMap.IsValid() && static_cast<uint32_t>(metallicMap) != 0) {
-                glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(metallicMap));
-            } else if (assetManager.GetDefaultTextures().size() > 4) {
-                glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[4]);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, 0);
-            }
-            meshShader->SetUniform(std::string("metallic_map_unit"), 6);
-
-            // Environment map for image-based lighting (Unit 7). Shares the
-            // equirect map that SkyboxPass draws; the PBR shader samples its mip
-            // chain as a cheap IBL prefilter. Invalid handle -> flat ambient,
-            // with a default texture bound so the sampler never points at an
-            // incomplete unit (Apple's GL driver logs "unit 7 ... unloadable,
-            // using zero texture" otherwise; u_useEnv=0 gates the sample).
-            {
-                const bool useEnv = renderer.iblEnabled && renderer.environmentMap.IsValid()
-                                    && static_cast<uint32_t>(renderer.environmentMap) != 0;
-                const auto& defaults = assetManager.GetDefaultTextures();
-                const GLuint envFallback = defaults.empty() ? 0 : static_cast<GLuint>(defaults[0]);
-                glActiveTexture(GL_TEXTURE7);
-                glBindTexture(GL_TEXTURE_2D, useEnv ? static_cast<uint32_t>(renderer.environmentMap) : envFallback);
-                meshShader->SetUniform(std::string("u_envMap"), 7);
-                meshShader->SetUniform(std::string("u_useEnv"), useEnv ? 1 : 0);
-                meshShader->SetUniform(std::string("u_envMaxLod"), renderer.environmentMaxLod);
-                meshShader->SetUniform(std::string("u_iblDiffuse"), renderer.iblDiffuseStrength);
-                meshShader->SetUniform(std::string("u_iblSpecular"), renderer.iblSpecularStrength);
-            }
+            BindTexture2D(2, material->baseMap, 0);
+            BindTexture2D(3, material->normalMap, 1);
+            BindTexture2D(4, pbrMat ? pbrMat->aoMap : TextureHandle{}, 2);
+            BindTexture2D(5, pbrMat ? pbrMat->roughnessMap : TextureHandle{}, 3);
+            BindTexture2D(6, pbrMat ? pbrMat->metallicMap : TextureHandle{}, 4);
+            // Terrain has its heights on this unit.
+            BindTexture2D(7, useEnv ? renderer.environmentMap : TextureHandle{}, 0);
 
             // VAT animation textures (units 8-9) + playback uniforms. vat.vert
             // treats vat_enabled == 0 as "use the static attributes", so a VAT
@@ -2097,38 +1922,8 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
                 meshShader->SetUniform(std::string("joint_count"), ready ? skinMat->jointCount : 0);
             }
 
-            glBindVertexArray(mesh->vao);
-            glBindBuffer(GL_ARRAY_BUFFER, mesh->ibo);
-
-#if defined(__EMSCRIPTEN__) || defined(ANDROID) || (defined(__APPLE__) && TARGET_OS_IOS)
-            // GLES 3 / WebGL 2.0 fallback: Non-instanced draw calls using World uniform
-            AE_GL_PROBE(renderer, "Opaque pass: PRIM-GLES before non-instanced loop");
-            for (const auto& inst : instances) {
-                meshShader->SetUniform(std::string("World"), inst.modelMatrix);
-                glDrawElements(
-                    GetGLPrimitiveType(material->renderState.topology), mesh->triCount * 3, GL_UNSIGNED_SHORT, 0
-                );
-                AE_GL_PROBE(renderer, "Opaque pass: PRIM-GLES after glDrawElements");
-            }
-#else
-            // Upload batched instance data
-            if (!instances.empty()) {
-                glBufferData(
-                    GL_ARRAY_BUFFER, instances.size() * sizeof(InstanceData), instances.data(), GL_DYNAMIC_DRAW
-                );
-                AE_GL_PROBE(renderer, "Opaque pass: PRIM after upload instance VBO");
-                glDrawElementsInstanced(
-                    GetGLPrimitiveType(material->renderState.topology),
-                    mesh->triCount * 3,
-                    GL_UNSIGNED_SHORT,
-                    nullptr,
-                    instances.size()
-                );
-                AE_GL_PROBE(renderer, "Opaque pass: PRIM after instanced draw");
-            }
-#endif
-
-            glBindVertexArray(0);
+            DrawInstances(batch);
+            AE_GL_PROBE(renderer, "Opaque pass: PRIM after draw");
             break;
         }
     }
@@ -2178,32 +1973,21 @@ void DeferredGeometryPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, C
     auto geometryShader = ctx->GetShader("geometry");
     geometryShader->Activate();
 
-    std::vector<RenderBatch> batches;
+    geometryShader->SetUniform(
+        "ProjectionView", ctx->GetShownCamera()->GetProjectionMatrix() * ctx->GetShownCamera()->GetViewMatrix()
+    );
+    geometryShader->SetUniform("baseMap", 2);
+    geometryShader->SetUniform("normalMap", 3);
+    geometryShader->SetUniform("aoMap", 4);
+    geometryShader->SetUniform("roughnessMap", 5);
+    geometryShader->SetUniform("metallicMap", 6);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
 
-    if (!renderer.GetOpaqueQueue().empty()) {
-        batches = BuildBatches(renderer.GetOpaqueQueue());
-    }
-    for (const auto& batch : batches) {
-        Mesh* mesh = AssetManager::Get().GetMeshPtr(batch.mesh);
-        const auto& instances = batch.instances;
-
-        if (!mesh || !mesh->initialized) throw std::runtime_error("Mesh uninitialized!");
-
-        Material* material = ResolveMaterialOrFallback(batch.material);
-
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(GL_LESS);
-
-        if (material->renderState.cull != CullMode::None) {
-            glCullFace(material->renderState.cull == CullMode::Front ? GL_FRONT : GL_BACK);
-            glEnable(GL_CULL_FACE);
-        } else {
-            glDisable(GL_CULL_FACE);
-        }
-
-        geometryShader->SetUniform(
-            "ProjectionView", ctx->GetMainCamera()->GetProjectionMatrix() * ctx->GetMainCamera()->GetViewMatrix()
-        );
+    for (const auto& batch : ctx->renderList.GetOpaque()) {
+        Mesh* mesh = batch.look.mesh;
+        Material* material = batch.look.material;
+        SetCulling(*material);
 
         switch (mesh->type) {
         case MeshType::TERRAIN:
@@ -2222,87 +2006,14 @@ void DeferredGeometryPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, C
         default: {
             // AO / roughness / metallic (units 4-6) are PBRMaterial fields.
             auto* pbrMat = dynamic_cast<PBRMaterial*>(material);
-            // Material textures - dynamically bound to Units 2-6
-            // Base Map (Unit 2)
-            glActiveTexture(GL_TEXTURE2);
-            TextureHandle baseMap = material->baseMap;
-            if (baseMap.IsValid() && static_cast<uint32_t>(baseMap) != 0) {
-                glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(baseMap));
-            } else if (assetManager.GetDefaultTextures().size() > 0) {
-                glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[0]);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, 0);
-            }
-            geometryShader->SetUniform("baseMap", 2);
-
-            // Normal Map (Unit 3)
-            glActiveTexture(GL_TEXTURE3);
-            TextureHandle normalMap = material->normalMap;
-            if (normalMap.IsValid() && static_cast<uint32_t>(normalMap) != 0) {
-                glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(normalMap));
-            } else if (assetManager.GetDefaultTextures().size() > 1) {
-                glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[1]);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, 0);
-            }
-            geometryShader->SetUniform("normalMap", 3);
-
-            // AO Map (Unit 4) — PBRMaterial only.
-            glActiveTexture(GL_TEXTURE4);
-            TextureHandle aoMap = pbrMat ? pbrMat->aoMap : TextureHandle{};
-            if (aoMap.IsValid() && static_cast<uint32_t>(aoMap) != 0) {
-                glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(aoMap));
-            } else if (assetManager.GetDefaultTextures().size() > 2) {
-                glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[2]);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, 0);
-            }
-            geometryShader->SetUniform("aoMap", 4);
-
-            // Roughness / Metallic (Units 5-6) — PBRMaterial only; same glTF
-            // map*factor contract as the forward pass (no map = default white).
-            {
-                glActiveTexture(GL_TEXTURE5);
-                TextureHandle roughnessMap = pbrMat ? pbrMat->roughnessMap : TextureHandle{};
-                if (roughnessMap.IsValid() && static_cast<uint32_t>(roughnessMap) != 0) {
-                    glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(roughnessMap));
-                } else if (assetManager.GetDefaultTextures().size() > 3) {
-                    glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[3]);
-                } else {
-                    glBindTexture(GL_TEXTURE_2D, 0);
-                }
-                geometryShader->SetUniform("roughnessMap", 5);
-
-                glActiveTexture(GL_TEXTURE6);
-                TextureHandle metallicMap = pbrMat ? pbrMat->metallicMap : TextureHandle{};
-                if (metallicMap.IsValid() && static_cast<uint32_t>(metallicMap) != 0) {
-                    glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(metallicMap));
-                } else if (assetManager.GetDefaultTextures().size() > 4) {
-                    glBindTexture(GL_TEXTURE_2D, assetManager.GetDefaultTextures()[4]);
-                } else {
-                    glBindTexture(GL_TEXTURE_2D, 0);
-                }
-                geometryShader->SetUniform("metallicMap", 6);
-
-                geometryShader->SetUniform("u_roughnessFactor", pbrMat ? pbrMat->roughnessFactor : 1.0f);
-                geometryShader->SetUniform("u_metallicFactor", pbrMat ? pbrMat->metallicFactor : 0.0f);
-            }
-
-            glBindVertexArray(mesh->vao);
-            glBindBuffer(GL_ARRAY_BUFFER, mesh->ibo);
-            if (!instances.empty()) {
-                glBufferData(
-                    GL_ARRAY_BUFFER, instances.size() * sizeof(InstanceData), instances.data(), GL_DYNAMIC_DRAW
-                );
-                glDrawElementsInstanced(
-                    GetGLPrimitiveType(material->renderState.topology),
-                    mesh->triCount * 3,
-                    GL_UNSIGNED_SHORT,
-                    nullptr,
-                    instances.size()
-                );
-            }
-            glBindVertexArray(0);
+            BindTexture2D(2, material->baseMap, 0);
+            BindTexture2D(3, material->normalMap, 1);
+            BindTexture2D(4, pbrMat ? pbrMat->aoMap : TextureHandle{}, 2);
+            BindTexture2D(5, pbrMat ? pbrMat->roughnessMap : TextureHandle{}, 3);
+            BindTexture2D(6, pbrMat ? pbrMat->metallicMap : TextureHandle{}, 4);
+            geometryShader->SetUniform("u_roughnessFactor", pbrMat ? pbrMat->roughnessFactor : 1.0f);
+            geometryShader->SetUniform("u_metallicFactor", pbrMat ? pbrMat->metallicFactor : 0.0f);
+            DrawInstances(batch);
         }
         }
     }
@@ -2338,16 +2049,16 @@ void DeferredLightingPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, C
     glBindTexture(GL_TEXTURE_2D, renderer.gl.gBuffer.materialRT);
     lightingShader->SetUniform("gMaterial", 3);
 
-    auto mainLight = ctx->GetMainLight();
-    lightingShader->SetUniform("cam_pos", ctx->GetMainCamera()->GetEyePosition());
+    auto mainLight = ctx->GetShownLight();
+    lightingShader->SetUniform("cam_pos", ctx->GetShownCamera()->GetEyePosition());
     lightingShader->SetUniform("mainLight.direction", mainLight->direction);
     lightingShader->SetUniform("mainLight.ambient", mainLight->ambient);
     lightingShader->SetUniform("mainLight.diffuse", mainLight->diffuse);
     lightingShader->SetUniform("mainLight.specular", mainLight->specular);
     lightingShader->SetUniform("mainLight.intensity", mainLight->intensity);
 
-    for (int i = 0; i < ctx->pointLights.size(); ++i) {
-        LightComponent* l = ctx->pointLights[i];
+    for (int i = 0; i < ctx->GetShownPointLights().size(); ++i) {
+        const LightView* l = &ctx->GetShownPointLights()[i];
         std::string prefix = "pointLights[" + std::to_string(i) + "]";
         lightingShader->SetUniform(prefix + ".position", l->GetPosition());
         lightingShader->SetUniform(prefix + ".ambient", l->ambient);
@@ -2356,7 +2067,7 @@ void DeferredLightingPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, C
         lightingShader->SetUniform(prefix + ".attenuation", l->attenuation);
         lightingShader->SetUniform(prefix + ".intensity", l->intensity);
     }
-    lightingShader->SetUniform("pointLightCount", static_cast<int>(ctx->pointLights.size()));
+    lightingShader->SetUniform("pointLightCount", static_cast<int>(ctx->GetShownPointLights().size()));
 
     renderer.screenBuffer->Draw(enc, PrimitiveTopology::TriangleStrip);
 
@@ -2368,7 +2079,7 @@ void TransparentPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) return;
 #endif
     ZoneScopedN("TransparentPass");
-    auto& cam = *ctx->GetMainCamera();
+    auto& cam = *ctx->GetShownCamera();
     Atmospheric::CameraInfo camInfo = { .view = cam.GetViewMatrix(),
                                         .projection = cam.GetProjectionMatrix(),
                                         .position = cam.GetEyePosition() };
@@ -2458,7 +2169,7 @@ void ScreenSpaceGIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
     if (!gtaoEnabled && !ssgiEnabled) return;
     if (!ssgiEnabled) _ssgiPrevValid = false;// invalidate history while SSGI is off
 
-    CameraComponent* cam = ctx->GetMainCamera();
+    const CameraView* cam = ctx->GetShownCamera();
     if (!cam) return;
     RenderTarget* src = renderer.msaaResolveRT ? renderer.msaaResolveRT.get() : renderer.sceneRT.get();
     if (!src) return;
@@ -2619,6 +2330,17 @@ void ScreenSpaceGIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
 }
 
 // WorldCanvasPass: World sprites with depth testing
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+static GPUCanvasPass::Output PassOn(RenderTarget* target, CommandEncoder* enc) {
+    return { .open =
+                 [=] {
+                     target->Begin(enc);
+                     return true;
+                 },
+             .close = [=] { target->End(); } };
+}
+#endif
+
 void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
@@ -2628,13 +2350,13 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
         // Same layer filter as the GL path below: 3D-space drawables only.
         std::vector<CanvasDrawable*> worldDrawables;
         for (auto* drawable : ctx->canvasDrawables) {
-            if (!drawable->gameObject->isActive) continue;
+            if (!drawable->gameObject->IsShown()) continue;
             if ((int)drawable->GetLayer() < (int)CanvasLayer::LAYER_WORLD_2D) worldDrawables.push_back(drawable);
         }
         if (worldDrawables.empty()) return;
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
         // Mirrored camera + reflection RT while PlanarReflectionPass drives us.
         ResolvedView rv = ResolveView(renderer, camera);
@@ -2643,15 +2365,15 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
         glm::vec3 camPos = rv.eye;
         std::sort(worldDrawables.begin(), worldDrawables.end(), [&camPos](CanvasDrawable* a, CanvasDrawable* b) {
             if (a->GetLayer() != b->GetLayer()) return a->GetLayer() < b->GetLayer();
-            float distA = glm::length(a->gameObject->GetPosition() - camPos);
-            float distB = glm::length(b->gameObject->GetPosition() - camPos);
+            float distA = glm::length(glm::vec3(a->gameObject->GetShownTransform()[3]) - camPos);
+            float distB = glm::length(glm::vec3(b->gameObject->GetShownTransform()[3]) - camPos);
             return distA > distB;// Back to front
         });
 
         // Drain through BatchRenderer2D's CPU path, same as CanvasPass.
         std::vector<BatchDrawCommand> allCommands;
         auto* br = renderer.GetBatchRenderer();
-        br->StartBatch();
+        br->BeginCommands(viewProj);
         for (auto* drawable : worldDrawables)
             drawable->Draw(br);
         allCommands = br->DrainToCommands();
@@ -2659,16 +2381,16 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
 
         // Render into the already-open target pass (depth-tested, read-only)
         // so world sprites are occluded by — but never occlude — 3D geometry.
-        rv.target->Begin(enc);
         gpuPass->Render(
             enc,
+            PassOn(rv.target, enc),
             viewProj,
             allCommands,
+            br->GetShaders(),
             /*depthTest=*/true,
             /*toSwapchain=*/false,
             (uint32_t)rv.target->GetNumSamples()
         );
-        rv.target->End();
         return;
     }
 #endif
@@ -2677,7 +2399,7 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
     // Filter all world-space drawables (3D layers only, below LAYER_WORLD_2D)
     std::vector<CanvasDrawable*> worldDrawables;
     for (auto* drawable : ctx->canvasDrawables) {
-        if (!drawable->gameObject->isActive) continue;
+        if (!drawable->gameObject->IsShown()) continue;
         if (static_cast<int>(drawable->GetLayer()) < static_cast<int>(CanvasLayer::LAYER_WORLD_2D)) {
             worldDrawables.push_back(drawable);
         }
@@ -2690,7 +2412,7 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
     // targets msaaResolveRT (post-resolve, so sprites go through bloom input),
     // which ResolveView's sceneRT default would not match — so pick the target
     // explicitly here.
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
     ResolvedView rv = ResolveView(renderer, camera);
     RenderTarget* target = renderer.viewOverride ? rv.target : renderer.msaaResolveRT.get();
@@ -2716,12 +2438,17 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
         if (a->GetLayer() != b->GetLayer()) {
             return a->GetLayer() < b->GetLayer();
         }
-        float distA = glm::length(a->gameObject->GetPosition() - camPos);
-        float distB = glm::length(b->gameObject->GetPosition() - camPos);
+        float distA = glm::length(glm::vec3(a->gameObject->GetShownTransform()[3]) - camPos);
+        float distB = glm::length(glm::vec3(b->gameObject->GetShownTransform()[3]) - camPos);
         return distA > distB;// Back to front
     });
 
-    renderer.GetBatchRenderer()->BeginBatch(viewProj);
+    renderer.GetBatchRenderer()->BeginBatch(
+        viewProj,
+        { .framebuffer = static_cast<GLRenderTarget*>(target)->GetNativeFBOID(),
+          .size = { target->GetWidth(), target->GetHeight() },
+          .testsDepth = true }
+    );
     for (auto* drawable : worldDrawables) {
         drawable->Draw(renderer.GetBatchRenderer());
     }
@@ -2750,7 +2477,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         // Collect 2D drawables (same layer filter as the GL path below)
         std::vector<CanvasDrawable*> drawables2D;
         for (auto* drawable : ctx->canvasDrawables) {
-            if (!drawable->gameObject->isActive) continue;
+            if (!drawable->gameObject->IsShown()) continue;
             if (drawable->GetLayer() < CanvasLayer::LAYER_UI_BACK) drawables2D.push_back(drawable);
         }
         std::sort(drawables2D.begin(), drawables2D.end(), [](CanvasDrawable* a, CanvasDrawable* b) {
@@ -2763,7 +2490,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         // Determine viewProj the same way as the GL path: prefer camera's orthographic
         // matrix so that world-space sprite positions map correctly.
         glm::mat4 viewProj;
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (camera && camera->IsOrthographic()) {
             viewProj = camera->GetProjectionMatrix() * camera->GetViewMatrix();
         } else {
@@ -2775,7 +2502,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         std::vector<BatchDrawCommand> allCommands;
         if (!drawables2D.empty()) {
             auto* br = renderer.GetBatchRenderer();
-            br->StartBatch();
+            br->BeginCommands(viewProj);
             for (auto* drawable : drawables2D)
                 drawable->Draw(br);
             auto drained = br->DrainToCommands();
@@ -2793,23 +2520,23 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         // Record into the shared per-frame encoder/render pass on sceneRT —
         // PostProcessPass is the sole pass that later writes sceneRT to the
         // swapchain, so we must not touch the swapchain or present here.
-        renderer.sceneRT->Begin(enc);
         gpuPass->Render(
             enc,
+            PassOn(renderer.sceneRT.get(), enc),
             viewProj,
             allCommands,
+            renderer.GetBatchRenderer()->GetShaders(),
             /*depthTest=*/false,
             /*toSwapchain=*/false,
             (uint32_t)renderer.sceneRT->GetNumSamples()
         );
-        renderer.sceneRT->End();
         return;
     }
 #endif
 
     std::vector<CanvasDrawable*> drawables2D;
     for (auto* drawable : ctx->canvasDrawables) {
-        if (!drawable->gameObject->isActive) continue;
+        if (!drawable->gameObject->IsShown()) continue;
         if (drawable->GetLayer() < CanvasLayer::LAYER_UI_BACK) {
             drawables2D.push_back(drawable);
         }
@@ -2838,7 +2565,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
 #endif
 
     glm::mat4 worldViewProj;
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (camera && camera->IsOrthographic()) {
         // NOTES: by default, 2D sprites are rendered with a world space orthographic camera
         worldViewProj = camera->GetProjectionMatrix() * camera->GetViewMatrix();
@@ -2850,9 +2577,12 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         worldViewProj = glm::ortho(0.0f, static_cast<float>(winW), static_cast<float>(winH), 0.0f, -1.0f, 1.0f);
     }
 
-    renderer.GetBatchRenderer()->BeginBatch(worldViewProj);
+    renderer.GetBatchRenderer()->BeginBatch(
+        worldViewProj,
+        { static_cast<GLRenderTarget*>(renderer.msaaResolveRT.get())->GetNativeFBOID(), { width, height } }
+    );
     for (auto drawable : drawables2D) {
-        if (!drawable->gameObject->isActive) continue;
+        if (!drawable->gameObject->IsShown()) continue;
         drawable->Draw(renderer.GetBatchRenderer());
     }
     for (const auto& cmd : renderer.GetCanvasQueue()) {
@@ -3020,12 +2750,28 @@ void Renderer::SubmitCanvasCommand(const BatchDrawCommand& cmd) {
     _canvasQueue.push_back(cmd);
 }
 
+// Drawables on the UI layers, back to front. CanvasPass leaves these out: they
+// are screen-space and drawn after post-processing, so their colours reach the
+// screen unchanged.
+static std::vector<CanvasDrawable*> CollectUIDrawables(GraphicsSubsystem* ctx) {
+    std::vector<CanvasDrawable*> out;
+    for (auto* drawable : ctx->canvasDrawables) {
+        if (!drawable->gameObject->IsShown()) continue;
+        if (drawable->GetLayer() >= CanvasLayer::LAYER_UI_BACK) out.push_back(drawable);
+    }
+    std::stable_sort(out.begin(), out.end(), [](CanvasDrawable* a, CanvasDrawable* b) {
+        if (a->GetLayer() != b->GetLayer()) return a->GetLayer() < b->GetLayer();
+        return a->GetZOrder() < b->GetZOrder();
+    });
+    return out;
+}
+
 void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         // Text2DComponent text is already drained into the canvas queue by
-        // CanvasPass::FlushTextToQueue() earlier in the render graph, so the
-        // only thing left to handle here is RmlUi's queued geometry.
+        // CanvasPass::FlushTextToQueue() earlier in the render graph, which
+        // leaves the UI-layer drawables and RmlUi's queued geometry.
         auto& uiQueue = renderer.GetUIQueue();
 
         GPUCanvasPass* gpuPass = renderer.GetGPUCanvasPass();
@@ -3038,7 +2784,12 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
         // via BatchRenderer2D's CPU path, matching what the GL path below
         // does by calling DrawGeometry() with cmd.transform directly.
         auto* br = renderer.GetBatchRenderer();
-        br->StartBatch();
+        auto logicalSize = Window::Get()->GetLogicalSize();
+        glm::mat4 projection = glm::ortho(0.0f, (float)logicalSize.width, (float)logicalSize.height, 0.0f, -1.0f, 1.0f);
+        br->BeginCommands(projection);
+        for (auto* drawable : CollectUIDrawables(ctx))
+            drawable->Draw(br);
+        br->SetBlendMode(BlendMode::Alpha);
         for (const auto& cmd : uiQueue)
             br->DrawGeometry(cmd.vertices, cmd.indices, cmd.textureID, cmd.transform);
         auto allCommands = br->DrainToCommands();
@@ -3050,40 +2801,22 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
 
         if (allCommands.empty()) return;
 
-        WGPUTextureView swapchainView = GfxFactory::GetCurrentSwapchainView();
-        if (!swapchainView) return;// surface not ready (device still initializing)
-
-        auto logicalSize = Window::Get()->GetLogicalSize();
-        glm::mat4 projection = glm::ortho(0.0f, (float)logicalSize.width, (float)logicalSize.height, 0.0f, -1.0f, 1.0f);
+        WGPUTexture swapchain = GfxFactory::GetCurrentSwapchainTexture();
+        if (!swapchain) return;// surface not ready (device still initializing)
 
         // UIPass runs after PostProcessPass, which has already resolved
-        // sceneRT to the swapchain — record onto the swapchain view directly
-        // (Load, not Clear, so the resolved frame underneath is preserved).
-        auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
-        WGPURenderPassColorAttachment ca{};
-        ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;// required for non-3D attachments
-        ca.view = swapchainView;
-        ca.loadOp = WGPULoadOp_Load;
-        ca.storeOp = WGPUStoreOp_Store;
-        WGPURenderPassDescriptor rpDesc{};
-        rpDesc.colorAttachmentCount = 1;
-        rpDesc.colorAttachments = &ca;
-        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(gpuEnc->encoder, &rpDesc);
-        gpuEnc->pass = pass;
-
+        // sceneRT to the swapchain — drawn onto that directly, over what is there.
         gpuPass->Render(
             enc,
+            { .screen = swapchain, .screenSamples = renderer.screenSamples },
             projection,
             allCommands,
+            br->GetShaders(),
             /*depthTest=*/false,
             /*toSwapchain=*/true,
             renderer.sceneRT ? (uint32_t)renderer.sceneRT->GetNumSamples() : 1u
         );
-
-        wgpuRenderPassEncoderEnd(pass);
-        wgpuRenderPassEncoderRelease(pass);
-        gpuEnc->pass = nullptr;
-        wgpuTextureViewRelease(swapchainView);
+        wgpuTextureRelease(swapchain);
         return;
     }
 #endif
@@ -3108,7 +2841,14 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
     glViewport(0, 0, Window::Get()->GetPhysicalSize().width, Window::Get()->GetPhysicalSize().height);
     glm::mat4 projection = glm::ortho(0.0f, width, height, 0.0f, -1.0f, 1.0f);
 
-    batchRenderer->BeginBatch(projection);
+    const auto physicalSize = Window::Get()->GetPhysicalSize();
+    batchRenderer->BeginBatch(
+        projection, { renderer.gl.finalFBO, { physicalSize.width, physicalSize.height }, /*isScreen=*/true }
+    );
+
+    for (auto* drawable : CollectUIDrawables(ctx))
+        drawable->Draw(batchRenderer);
+    batchRenderer->SetBlendMode(BlendMode::Alpha);
 
     for (const auto& cmd : queue) {
         batchRenderer->DrawGeometry(cmd.vertices, cmd.indices, cmd.textureID, cmd.transform);
@@ -3117,6 +2857,16 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
     ctx->RenderBufferedText(batchRenderer);
 
     batchRenderer->EndBatch();
+
+#ifdef __EMSCRIPTEN__
+    // Blend modes may have made holes in what was opaque, and the page would show there.
+    if (renderer.clearColor.a >= 1.0f) {
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
+#endif
 
     // Restore state
     glEnable(GL_DEPTH_TEST);

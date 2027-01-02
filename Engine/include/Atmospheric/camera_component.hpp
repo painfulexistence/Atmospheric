@@ -31,6 +31,49 @@ struct CameraProps {
     }
 };
 
+// What the renderer needs to know of a camera. It gets a copy for each frame.
+class CameraView {
+public:
+    CameraView() = default;
+    CameraView(
+        const glm::vec3& eye,
+        const glm::vec3& direction,
+        const glm::mat4& view,
+        const glm::mat4& projection,
+        bool isOrtho
+    )
+      : _eye(eye), _direction(direction), _view(view), _projection(projection), _isOrthographic(isOrtho),
+        _frustum(projection * view) {
+    }
+
+    bool IsOrthographic() const {
+        return _isOrthographic;
+    }
+    const glm::vec3& GetEyePosition() const {
+        return _eye;
+    }
+    const glm::vec3& GetEyeDirection() const {
+        return _direction;
+    }
+    const glm::mat4& GetViewMatrix() const {
+        return _view;
+    }
+    const glm::mat4& GetProjectionMatrix() const {
+        return _projection;
+    }
+    const Frustum& GetViewFrustum() const {
+        return _frustum;
+    }
+
+private:
+    glm::vec3 _eye = glm::vec3(0.0f);
+    glm::vec3 _direction = glm::vec3(0.0f, 0.0f, -1.0f);
+    glm::mat4 _view = glm::mat4(1.0f);
+    glm::mat4 _projection = glm::mat4(1.0f);
+    bool _isOrthographic = false;
+    Frustum _frustum = Frustum(glm::mat4(1.0f));
+};
+
 class CameraComponent : public Component {
 public:
     CameraComponent(GameObject* gameObject, const CameraProps& props);
@@ -45,6 +88,9 @@ public:
     // internally, like CameraProps::perspective::fieldOfView).
     void SetPerspective(float fov, float aspectRatio, float nearClip, float farClip);
 
+    // For a window that changed shape; the rest of the perspective stays.
+    void SetAspectRatio(float aspectRatio);
+
     void SetOrthographic(float width, float height, float nearClip, float farClip);
 
     bool IsOrthographic() const {
@@ -58,6 +104,9 @@ public:
     glm::mat4 GetViewMatrix();
 
     glm::mat4 GetProjectionMatrix();
+
+    // As it is now.
+    CameraView GetView();
 
     // Cached view frustum. Rebuilt lazily when the projection or the derived
     // view-projection matrix changes (bit-compared, so a stationary camera

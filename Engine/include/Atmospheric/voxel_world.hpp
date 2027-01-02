@@ -51,7 +51,7 @@ public:
     // live value without touching VoxelWorld directly.
     int paletteIndex = 4;
 
-    void SubmitRenderCommands(Renderer* renderer, const glm::mat4& viewProj, const glm::vec3& cameraPos);
+    void Submit(GraphicsSubsystem* graphics, const glm::mat4& viewProj, const glm::vec3& cameraPos);
 
     uint8_t GetVoxel(int wx, int wy, int wz) const;
     void SetVoxel(int wx, int wy, int wz, uint8_t type);

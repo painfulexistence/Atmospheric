@@ -44,7 +44,7 @@ void VoxelWorldComponent::OnTick(float dt) {
     glm::vec3 pos = _camera->gameObject->GetPosition();
     glm::mat4 viewProj = _camera->GetProjectionMatrix() * _camera->GetViewMatrix();
     _world.Update(dt, pos);
-    _world.SubmitRenderCommands(GraphicsSubsystem::Get()->renderer.get(), viewProj, pos);
+    _world.Submit(GraphicsSubsystem::Get(), viewProj, pos);
 }
 
 void VoxelWorldComponent::DrawImGui() {

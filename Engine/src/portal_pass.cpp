@@ -82,18 +82,16 @@ void PortalPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         v.seenThisFrame = false;
     }
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
     if (!renderer.sceneRT) return;
 
     // Collect every PortalMaterial draw submitted this frame. Portals sit in
-    // the transparent queue (see PortalMaterial's comment).
+    // the transparent list (see PortalMaterial's comment).
     std::unordered_map<PortalMaterial*, std::pair<glm::mat4, Mesh*>> found;
-    for (const auto& s : renderer.GetTransparentQueue()) {
-        Mesh* mesh = AssetManager::Get().GetMeshPtr(s.cmd.mesh);
-        if (!mesh) continue;
-        auto* pm = dynamic_cast<PortalMaterial*>(AssetManager::Get().ResolveMaterial(mesh->GetMaterial()));
-        if (pm) found[pm] = { s.cmd.transform, mesh };
+    for (const auto& batch : ctx->renderList.GetTransparent()) {
+        if (auto* pm = dynamic_cast<PortalMaterial*>(batch.look.material))
+            found[pm] = { batch.Place(), batch.look.mesh };
     }
     if (found.empty()) return;
 
@@ -216,7 +214,7 @@ void PortalPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
             replay.skybox->skyColor = skyColor;
             if (mainSky) replay.skybox->horizonColor = mainSky->horizonColor;
             // Voxel palette rides on VoxelMaterial and reaches replay.voxel
-            // through the shared render queue — no per-pass mirroring needed.
+            // through the shared render list — no per-pass mirroring needed.
 
             renderer.viewOverride = &ov;
             v.rts[i]->Clear(glm::vec4(skyColor, 1.0f));
@@ -336,7 +334,7 @@ WGPUBindGroup PortalPass::_getOrCreateSurfTexBG(WGPUTexture tex) {
 void PortalPass::DrawPortalSurfaces(
     GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc, int sampleLevel, const Material* exclude
 ) {
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
 
     // Anything to draw?

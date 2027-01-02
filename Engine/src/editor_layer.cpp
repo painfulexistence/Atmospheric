@@ -125,14 +125,14 @@ void EditorLayer::DrawAppView() {
         const auto& entities = _app->GetEntities();
         int rootCount = 0;
         for (const auto& e : entities)
-            if (!e->parent) ++rootCount;
+            if (!e->GetParent()) ++rootCount;
         ImGui::Text("Scene (%d / %d)", rootCount, static_cast<int>(entities.size()));
         if (ImGui::Button("Reload Scene")) {
             _app->ReloadScene();
         }
         ImGui::Separator();
         for (const auto& entity : entities) {
-            if (!entity->parent) DrawEntityNode(entity.get(), entities);
+            if (!entity->GetParent()) DrawEntityNode(entity.get(), entities);
         }
         ImGui::EndChild();
 
@@ -152,7 +152,7 @@ void EditorLayer::DrawAppView() {
 void EditorLayer::DrawEntityNode(GameObject* entity, const std::vector<std::unique_ptr<GameObject>>& all) {
     bool hasChildren = false;
     for (const auto& e : all) {
-        if (e->parent == entity) {
+        if (e->GetParent() == entity) {
             hasChildren = true;
             break;
         }
@@ -168,7 +168,7 @@ void EditorLayer::DrawEntityNode(GameObject* entity, const std::vector<std::uniq
     if (hasChildren) {
         if (open) {
             for (const auto& e : all) {
-                if (e->parent == entity) DrawEntityNode(e.get(), all);
+                if (e->GetParent() == entity) DrawEntityNode(e.get(), all);
             }
             ImGui::TreePop();
         }
@@ -180,7 +180,8 @@ void EditorLayer::DrawEntityInspector(GameObject* entity) {
     // Entity-level toggle: an inactive GameObject is neither ticked nor
     // submitted for rendering (GameObject::Tick / GraphicsSubsystem submission),
     // so this hides the entity and drops its whole draw/update budget.
-    ImGui::Checkbox("Active", &entity->isActive);
+    bool isActive = entity->IsActive();
+    if (ImGui::Checkbox("Active", &isActive)) entity->SetActive(isActive);
     ImGui::Separator();
     for (const auto& comp : entity->GetComponents()) {
         // Per-component enable checkbox gates OnTick / OnPhysicsTick via

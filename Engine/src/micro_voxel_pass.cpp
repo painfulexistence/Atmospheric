@@ -304,9 +304,9 @@ void MicroVoxelPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Command
     const int brickDim = vol->brickDim;
     const float voxelSize = vol->voxelSize;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
-    LightComponent* light = ctx->GetMainLight();
+    const LightView* light = ctx->GetShownLight();
 
     const glm::mat4 viewProj = camera->GetProjectionMatrix() * camera->GetViewMatrix();
     const glm::mat4 invViewProj = glm::inverse(viewProj);

@@ -13,6 +13,8 @@
 #include <optional>
 #include <vector>
 
+class InstanceBuffer;
+
 enum class MeshType {
     PRIM = 0,
     TERRAIN = 1,
@@ -47,6 +49,15 @@ public:
     // Attach a parallel per-vertex skinning stream (joints/weights) at attribute
     // locations 9/10 on this mesh's VAO. Call after Initialize (GL path only).
     void UploadSkinData(const std::vector<SkinVertex>& skin);
+
+    // Draws indexed geometry once for each of `count` places, which reach the vertex
+    // shader as `layout(location = 5) in mat4 World` (OpenGL only).
+    void DrawInstances(const InstanceBuffer& places, uint32_t first, uint32_t count, GLenum primitive);
+
+    // Another number whenever the geometry has changed, and never that of another mesh.
+    uint64_t GetRevision() const {
+        return _revision;
+    }
 
     // Dynamic update methods for per-frame geometry (legacy)
     template<typename VertexType>
@@ -118,6 +129,10 @@ public:
 
 private:
     GLuint vbo, ebo;
+    uint64_t _revision = 0;
+    // What the instance attributes point at.
+    uint64_t _placesSerial = 0;
+    uint32_t _firstPlace = 0;
     GLuint _skinVbo = 0;// parallel skinning attributes (joints/weights); 0 until UploadSkinData
     GLenum _primitiveType = GL_TRIANGLES;
     AABB _bounds;

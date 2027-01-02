@@ -2,12 +2,13 @@
 #include "game_object.hpp"
 #include "imgui.h"
 
-TransformComponent::TransformComponent(GameObject* owner, glm::vec3 position, glm::vec3 rotation, glm::vec3 scale) {
+TransformComponent::TransformComponent(GameObject* owner, glm::vec3 position, glm::vec3 rotation, glm::vec3 scale)
+  : _row(Transforms::Get().Add(position, rotation, scale)) {
     gameObject = owner;
-    _position = position;
-    _rotation = rotation;
-    _scale = scale;
-    UpdateTransform();
+}
+
+TransformComponent::~TransformComponent() {
+    Transforms::Get().Remove(_row);
 }
 
 void TransformComponent::DrawImGui() {
@@ -20,69 +21,53 @@ void TransformComponent::DrawImGui() {
 }
 
 void TransformComponent::SetPosition(const glm::vec3& position) {
-    _position = position;
-    UpdateTransform();
+    Transforms::Get().SetPosition(_row, position);
 }
 
 void TransformComponent::SetRotation(const glm::vec3& rotation) {
-    _rotation = rotation;
-    UpdateTransform();
+    Transforms::Get().SetRotation(_row, rotation);
 }
 
 void TransformComponent::SetScale(const glm::vec3& scale) {
-    _scale = scale;
-    UpdateTransform();
+    Transforms::Get().SetScale(_row, scale);
 }
 
 glm::mat4 TransformComponent::GetLocalTransform() const {
-    return _localToWorld;
+    return Transforms::Get().Local(_row);
 }
 
 glm::mat4 TransformComponent::GetWorldTransform() const {
-    if (gameObject && gameObject->parent) {
-        return gameObject->parent->GetTransform() * _localToWorld;
-    }
-    return _localToWorld;
+    return Transforms::Get().World(_row);
 }
 
 void TransformComponent::SetLocalTransform(const glm::mat4& transform) {
-    _localToWorld = transform;
-    UpdatePositionRotationScale();
+    Transforms::Get().SetLocal(_row, transform);
 }
 
 void TransformComponent::SetWorldTransform(const glm::mat4& transform) {
-    if (gameObject && gameObject->parent) {
-        glm::mat4 parentTransform = gameObject->parent->GetTransform();
-        _localToWorld = glm::inverse(parentTransform) * transform;
-    } else {
-        _localToWorld = transform;
-    }
-    UpdatePositionRotationScale();
+    Transforms::Get().SetWorld(_row, transform);
 }
 
 void TransformComponent::SyncWorldTransform(const glm::mat4& transform) {
-    SetWorldTransform(transform);
-}
-
-// Update local matrix from P/R/S
-void TransformComponent::UpdateTransform() {
-    _localToWorld = glm::translate(glm::mat4(1.0f), _position) * glm::mat4_cast(glm::quat(_rotation))
-                    * glm::scale(glm::mat4(1.0f), _scale);
-}
-
-// Update P/R/S from local matrix
-void TransformComponent::UpdatePositionRotationScale() {
-    _position = glm::vec3(_localToWorld[3]);
-    _rotation = glm::eulerAngles(glm::quat_cast(glm::mat3(_localToWorld)));
-    _scale = glm::vec3(glm::length(_localToWorld[0]), glm::length(_localToWorld[1]), glm::length(_localToWorld[2]));
+    // A rigidbody's transform has no scale; keep the object's own.
+    auto& transforms = Transforms::Get();
+    glm::vec3 scale = transforms.GetScale(_row);
+    if (transforms.GetParent(_row) != Transforms::NONE) {
+        const glm::mat4& world = transforms.World(_row);
+        for (int axis = 0; axis < 3; ++axis)
+            scale[axis] = glm::length(glm::vec3(world[axis]));
+    }
+    glm::mat4 scaled = transform;
+    for (int axis = 0; axis < 3; ++axis)
+        scaled[axis] *= scale[axis];
+    SetWorldTransform(scaled);
 }
 
 // User-friendly API using degrees
 void TransformComponent::SetEulerAngles(const glm::vec3& degrees) {
-    _rotation = glm::radians(degrees);
-    UpdateTransform();
+    SetRotation(glm::radians(degrees));
 }
 
 glm::vec3 TransformComponent::GetEulerAngles() const {
-    return glm::degrees(_rotation);
+    return glm::degrees(GetRotation());
 }

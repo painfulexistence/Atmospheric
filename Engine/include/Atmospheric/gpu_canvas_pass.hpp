@@ -1,9 +1,10 @@
 #pragma once
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
 #include "batch_renderer_2d.hpp"
+#include "canvas_shader.hpp"
 #include "command_encoder.hpp"
 #include "gpu_pipeline.hpp"
-#include "material.hpp"
+#include <functional>
 #include <glm/glm.hpp>
 #include <unordered_map>
 #include <vector>
@@ -15,8 +16,9 @@
 // has a live WGPUDevice (async browser init).
 class GPUCanvasPass {
 public:
-    static constexpr int MAX_VERTS = 32768;// 8192 quads × 4
-    static constexpr int MAX_INDICES = 49152;// 8192 quads × 6
+    // What the geometry buffers start with; they grow when a frame needs more.
+    static constexpr int INITIAL_VERTS = 32768;// 8192 quads × 4
+    static constexpr int INITIAL_INDICES = 49152;// 8192 quads × 6
     // Full 3D position: WorldCanvasPass feeds world-space vertices through a
     // perspective viewProj, so z must survive to the shader (dropping it
     // projects every world sprite onto the z=0 plane — they vanish).
@@ -31,10 +33,20 @@ public:
     GPUCanvasPass() = default;
     ~GPUCanvasPass();
 
-    // Records draw calls into the WGPURenderPassEncoder already open on enc
-    // (caller must have called sceneRT->Begin(enc) first and will call End()
-    // afterward, or opened a render pass on the swapchain view directly —
-    // see toSwapchain below).
+    // Opens and closes the render pass on what the caller draws on, leaving it in
+    // the GPUCommandEncoder. Drawing into a texture needs a pass of its own, so
+    // this one may be closed and opened again (keeping what is there) a few times.
+    struct Output {
+        std::function<bool()> open;// false when there is nothing to draw on
+        std::function<void()> close;
+        // Instead of the two: the texture of the swapchain, which this can also copy
+        // and give a depth buffer, and draw on with more samples (4, or 1 for none).
+        WGPUTexture screen = nullptr;
+        uint32_t screenSamples = 1;
+    };
+
+    // Records draw calls into the render pass that `output` opens, and into the
+    // textures that the commands turn to.
     //
     // depthTest selects the pipeline variant used by WorldCanvasPass: depth
     // is tested (read-only, no write) against sceneRT's depth buffer so
@@ -52,12 +64,16 @@ public:
     // on the first call (lazy init); pass renderer.sceneRT->GetNumSamples().
     void Render(
         CommandEncoder* enc,
+        const Output& output,
         const glm::mat4& viewProj,
         const std::vector<BatchDrawCommand>& commands,
+        CanvasShaders& shaders,
         bool depthTest = false,
         bool toSwapchain = false,
         uint32_t sceneSampleCount = 1
     );
+
+    static GpuPipelineBuilder::Blend MapBlend(BlendMode m);
 
     bool IsReady() const {
         // BGLs get created together with the first (Canvas, Alpha) pipeline
@@ -102,41 +118,26 @@ struct VOut {
 
     void _init(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat format, uint32_t sceneSampleCount);
     WGPUBindGroup _getOrCreateTexBG(uint32_t texID);
+    // Lets go of textures that were released since.
+    void _dropReleasedTextures();
 
-    // Pipelines are keyed by (variant, RenderState hash). Variant selects the
-    // color-target format / depth state that varies across the three canvas
-    // passes; RenderState carries the per-command surface state (currently
-    // blend — depth/cull/polygon/topology aren't varied by canvas draws, but
-    // this keeps the cache key structurally consistent with the material-side
-    // pipeline caches so future extensions don't need to rewire it).
-    enum class Variant : uint32_t {
-        Canvas = 0,// depth-transparent (Always), sceneRT format
-        WorldCanvas = 1,// depth-tested read-only (LessEqual), sceneRT format
-        UI = 2,// no depth, swapchain format
-    };
-    struct PipelineKey {
-        Variant variant;
-        size_t rsHash;// RenderState::Hash()
-        bool operator==(const PipelineKey& o) const {
-            return variant == o.variant && rsHash == o.rsHash;
-        }
-    };
-    struct PipelineKeyHash {
-        size_t operator()(const PipelineKey& k) const {
-            return (static_cast<size_t>(k.variant) << 56) ^ k.rsHash;
-        }
-    };
-    WGPURenderPipeline _getOrCreatePipeline(Variant v, const RenderState& rs);
-    static RenderState _toRenderState(BlendMode m);
-    static GpuPipelineBuilder::Blend _mapBlend(BlendMode m);
+    // By what the pass draws on and the blend mode: see _getOrCreatePipeline.
+    std::unordered_map<uint64_t, WGPURenderPipeline> _pipelines;
+    WGPURenderPipeline _getOrCreatePipeline(
+        const CanvasShaders::PassFormat& format, BlendMode blend, CanvasMaskStep maskStep = CanvasMaskStep::Draw
+    );
+    // Makes `texture` one of this kind, if it is not already; the contents are not kept.
+    void _reserveTexture(WGPUTexture& texture, const WGPUTextureDescriptor& desc);
     static const std::vector<GpuVertexAttr>& _quadAttrs();
+    // Makes `buffer` hold at least `size` bytes; the contents are not kept. True
+    // when it is another buffer now. (Its handle may still be the same number.)
+    bool _reserve(WGPUBuffer& buffer, uint64_t size, WGPUBufferUsage usage);
 
     WGPUDevice _device = nullptr;
     WGPUQueue _queue = nullptr;
     WGPUTextureFormat _sceneFormat = WGPUTextureFormat_Undefined;
     uint32_t _sceneSampleCount = 1;
 
-    std::unordered_map<PipelineKey, WGPURenderPipeline, PipelineKeyHash> _pipelines;
     WGPUBindGroupLayout _uniformBGL = nullptr;
     WGPUBindGroupLayout _texBGL = nullptr;
     // Per-variant geometry buffers. All three Render() invocations record
@@ -147,12 +148,22 @@ struct VOut {
     WGPUBuffer _indexBufs[UNIFORM_SLOT_COUNT] = {};
     WGPUBuffer _uniformBuf = nullptr;
     WGPUBindGroup _uniformBG = nullptr;
+    // What one Render() call needs beyond its viewProj: the projections of the
+    // textures it draws into, and the uniform buffers of its shaders. Per pass
+    // variant, like the geometry.
+    WGPUBuffer _blockBufs[UNIFORM_SLOT_COUNT] = {};
+    WGPUBindGroup _blockBGs[UNIFORM_SLOT_COUNT] = {};
+    std::vector<uint8_t> _blocks;
     // Two samplers so each texture is sampled with the filter it was uploaded
     // with (GfxFactory::GetTextureFilter) — GL bakes the filter per texture,
     // this restores that on WebGPU where the filter lives on the sampler.
     WGPUSampler _samplerLinear = nullptr;
     WGPUSampler _samplerNearest = nullptr;
     WGPUTexture _whiteTex = nullptr;
+    // For what is drawn on the screen: its samples, its depth, and what was there before.
+    WGPUTexture _screenSamples = nullptr;
+    WGPUTexture _screenDepth = nullptr;
+    WGPUTexture _screenBehind = nullptr;
 
     std::vector<float> _verts;
     std::vector<uint32_t> _indices;

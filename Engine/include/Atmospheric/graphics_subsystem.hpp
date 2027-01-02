@@ -6,6 +6,7 @@
 #include "light_component.hpp"
 #include "mesh.hpp"
 #include "mesh_renderer_component.hpp"
+#include "render_list.hpp"
 #include "render_target.hpp"
 #include "shader.hpp"
 #include "subsystem.hpp"
@@ -36,11 +37,10 @@ struct CameraData {
     glm::mat4 projectionMatrix;
 };
 
-// InstanceData moved to vertex.hpp (included above) so RenderCommand and
+// InstanceData moved to vertex.hpp (included above) so RenderList and
 // MeshInstancerComponent can reference it without depending on this subsystem header.
 
 class Renderer;
-
 class MeshRendererComponent;
 class MeshInstancerComponent;
 class CanvasDrawable;
@@ -59,9 +59,8 @@ public:
         return _instance;
     }
     std::vector<GLuint> canvasTextures;
-    std::vector<MeshRendererComponent*> renderables;
-    // Instanced clouds — each submits one span command covering all its
-    // instances, instead of one command per instance like `renderables`.
+    // What is drawn in the 3D world; MeshRendererComponent registers itself here.
+    RenderList renderList;
     std::vector<MeshInstancerComponent*> instancers;
     std::vector<CanvasDrawable*> canvasDrawables;
     std::vector<LightComponent*> directionalLights;
@@ -85,15 +84,33 @@ public:
     void DrawImGui(float dt) override;
 
     void Reset();
-    void Render(CameraComponent* camera, float dt);
+    // Takes what the next Render() needs from the game, which neither changes nor asks
+    // the game for it while it draws.
+    void Publish();
+    void Render(float dt);
 
     void PushDebugLine(DebugVertex from, DebugVertex to) {
         debugLines.push_back(from);
         debugLines.push_back(to);
     }
 
+    // The first camera the game added. The default one registers itself before
+    // any other, and only stands in while there is none; the same goes for lights.
     CameraComponent* GetMainCamera() const {
-        return cameras.size() > 0 ? cameras[0] : defaultCamera;
+        for (auto* camera : cameras)
+            if (camera != defaultCamera) return camera;
+        return defaultCamera;
+    }
+
+    // The same for the renderer: as they were at the last Publish().
+    const CameraView* GetShownCamera() const {
+        return &_shownCamera;
+    }
+    const LightView* GetShownLight() const {
+        return &_shownLight;
+    }
+    const std::vector<LightView>& GetShownPointLights() const {
+        return _shownPointLights;
     }
 
     // Eye position of the view currently being rendered: the mirrored camera
@@ -104,7 +121,9 @@ public:
     glm::vec3 GetActiveEyePosition() const;
 
     LightComponent* GetMainLight() const {
-        return directionalLights.size() > 0 ? directionalLights[0] : defaultLight;
+        for (auto* light : directionalLights)
+            if (light != defaultLight) return light;
+        return defaultLight;
     }
 
     SunComponent* GetMainSun() const {
@@ -115,7 +134,6 @@ public:
     ShaderProgram* GetShaderByID(uint32_t id) const;
     MeshHandle GetMesh(const std::string& name) const;
 
-    MeshRendererComponent* RegisterMesh(MeshRendererComponent* mesh);
     MeshInstancerComponent* RegisterInstancer(MeshInstancerComponent* instancer);
     CameraComponent* RegisterCamera(CameraComponent* camera);
     LightComponent* RegisterLight(LightComponent* light);
@@ -124,7 +142,6 @@ public:
 
     void UnregisterCamera(CameraComponent* camera);
     void UnregisterLight(LightComponent* light);
-    void UnregisterMesh(MeshRendererComponent* mesh);
     void UnregisterInstancer(MeshInstancerComponent* instancer);
     void UnregisterCanvasDrawable(CanvasDrawable* drawable);
 
@@ -212,6 +229,10 @@ private:
     std::vector<std::shared_ptr<RenderTarget>> _renderTargets;
     CameraComponent* defaultCamera = nullptr;
     LightComponent* defaultLight = nullptr;
+
+    CameraView _shownCamera;
+    LightView _shownLight{};
+    std::vector<LightView> _shownPointLights;
 
     std::unordered_map<uint32_t, std::unique_ptr<Buffer>> _renderMeshes;
     uint32_t _nextRenderMeshId = 0;

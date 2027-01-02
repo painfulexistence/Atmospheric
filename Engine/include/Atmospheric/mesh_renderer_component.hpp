@@ -27,10 +27,8 @@ public:
     // Resolves the override handle, falling back to the mesh's own material.
     Material* GetMaterial() const;
 
-    // The raw per-instance override handle (INVALID when none is set). The
-    // submission path forwards this into RenderCommand::material, where INVALID
-    // is resolved to the mesh's own material downstream. Distinct from
-    // GetMaterial(), which resolves to a Material* for the inspector.
+    // This one's own; INVALID means the mesh's. GetMaterial() is the one it is
+    // really drawn with.
     MaterialHandle GetMaterialHandle() const {
         return _material;
     }
@@ -38,6 +36,9 @@ public:
     void SetMaterial(MaterialHandle material);
 
 private:
+    void Update();
+
     MeshHandle _mesh;
     MaterialHandle _material;
+    uint32_t _item = 0xffffffff;// RenderList::NONE
 };

@@ -1,0 +1,107 @@
+name: CI (JavaScript)
+
+# The engine as a JavaScript library: builds the WebGL modules, then compares
+# what they draw with PixiJS in Chromium. The WebGPU modules are compiled by
+# ci-web.yml, which builds all targets.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Engine/**'
+      - 'Examples/JavaScript/**'
+      - 'cmake/**'
+      - 'scripts/buildJs.sh'
+      - 'triplets/**'
+      - 'ports/**'
+      - 'CMakeLists.txt'
+      - 'vcpkg.json'
+      - '.github/workflows/ci-js.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  js:
+    name: JavaScript library
+    runs-on: ubuntu-latest
+
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Unit tests
+        working-directory: Engine/frontends/js
+        run: |
+          npm ci
+          npm run check
+          npm test
+
+      - name: Detect required Emscripten version
+        id: emsdk-version
+        run: echo "version=$(./scripts/checkEmscriptenVersion.sh --print-primary-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: ${{ steps.emsdk-version.outputs.version }}
+          actions-cache-folder: emsdk-${{ steps.emsdk-version.outputs.version }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config
+
+      - name: Cache vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-bin-js-${{ hashFiles('vcpkg.json', 'triplets/wasm32-emscripten.cmake') }}
+          restore-keys: vcpkg-bin-js-
+
+      - name: Ensure vcpkg binary cache directory exists
+        run: mkdir -p .vcpkg-cache
+
+      - name: Build
+        run: ./scripts/buildJs.sh webgl webgl-threads
+
+      - name: Browser tests
+        working-directory: Engine/frontends/js
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:browser
+
+      - name: Build the example
+        working-directory: Examples/JavaScript
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: atmospheric-js-${{ github.sha }}
+          path: |
+            Engine/frontends/js/package.json
+            Engine/frontends/js/README.md
+            Engine/frontends/js/dist/
+            Engine/frontends/js/engine/
+          retention-days: 30
+
+      - name: Upload pictures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: js-test-pictures
+          path: Engine/frontends/js/test/browser/out/

@@ -16,6 +16,8 @@
 #include "renderer.hpp"
 #include "sprite_component.hpp"
 #include "stb_image.h"
+#include "transforms.hpp"
+#include <algorithm>
 #include <fstream>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -30,11 +32,38 @@ GraphicsSubsystem* GraphicsSubsystem::_instance = nullptr;
 
 glm::vec3 GraphicsSubsystem::GetActiveEyePosition() const {
     if (renderer && renderer->viewOverride) return renderer->viewOverride->eyePos;
-    CameraComponent* cam = GetMainCamera();
-    return cam ? cam->GetEyePosition() : glm::vec3(0.0f);
+    return _shownCamera.GetEyePosition();
 }
 
-GraphicsSubsystem::GraphicsSubsystem() {
+// What a mesh and a material come to, for the list of things to draw.
+static bool ResolveLook(uint32_t meshID, uint32_t materialID, RenderList::Look& look) {
+    auto& assets = AssetManager::Get();
+    Mesh* mesh = assets.GetMeshPtr(MeshHandle(meshID));
+    if (!mesh || !mesh->initialized) return false;
+    Material* material = assets.ResolveMaterial(materialID ? MaterialHandle(materialID) : mesh->GetMaterial());
+    if (!material) return false;
+    const int queue = material->GetFinalRenderQueue();
+    if (queue >= static_cast<int>(RenderQueue::Overlay)) return false;// TODO: handle overlay objects
+
+    const bool isTransparent = queue >= static_cast<int>(RenderQueue::Transparent);
+    look.mesh = mesh;
+    look.material = material;
+    look.queue = queue;
+    look.kind = isTransparent                   ? RenderList::Look::Kind::Transparent
+                : mesh->type == MeshType::VOXEL ? RenderList::Look::Kind::Voxels
+                                                : RenderList::Look::Kind::Opaque;
+    look.bounds = mesh->GetBounds();
+    // PortalPass needs the partner's surface (for its place) even when that partner is
+    // behind the main camera, which is the common case for facing pairs.
+    look.isAlwaysDrawn = dynamic_cast<PortalMaterial*>(material) != nullptr;
+    look.castsShadow = mesh->type == MeshType::PRIM;
+    look.isAnimated = dynamic_cast<VATMaterial*>(material) != nullptr;
+    look.shape = mesh->GetRevision() << 8 | static_cast<uint64_t>(material->renderState.cull) << 4
+                 | static_cast<uint64_t>(material->renderState.topology);
+    return true;
+}
+
+GraphicsSubsystem::GraphicsSubsystem() : renderList(ResolveLook) {
     if (_instance != nullptr) throw std::runtime_error("GraphicsSubsystem is already initialized!");
 
     _instance = this;
@@ -122,6 +151,9 @@ void GraphicsSubsystem::Init(Application* app) {
     renderer = std::make_unique<Renderer>();
     renderer->Init(width, height);
     window->AddFramebufferResizeCallback([this](int newWidth, int newHeight) {
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+        GfxFactory::ResizeSwapchain(newWidth, newHeight);
+#endif
         renderer->Resize(newWidth, newHeight);
     });
 
@@ -137,155 +169,53 @@ void GraphicsSubsystem::Process(float dt) {
 }
 
 // NOTES: this only fills in command buffers, rendering should be done by the renderer
-void GraphicsSubsystem::Render(CameraComponent* camera, float dt) {
+void GraphicsSubsystem::Publish() {
+    if (auto* camera = GetMainCamera()) _shownCamera = camera->GetView();
+    if (auto* light = GetMainLight()) _shownLight = light->GetView();
+    _shownPointLights.clear();
+    for (const auto* light : pointLights)
+        _shownPointLights.push_back(light->GetView());
+
+    std::vector<RenderList::Cloud> clouds;
+    for (auto* instancer : instancers)
+        if (instancer->gameObject && instancer->gameObject->IsShown()) clouds.push_back(instancer->GetCloud());
+    renderList.Publish(Transforms::Get(), std::move(clouds));
+}
+
+void GraphicsSubsystem::Render(float dt) {
     ZoneScopedN("GraphicsSubsystem::Render");
 
-    // NOTE: this function is backend-agnostic — command submission is a CPU
-    // queue push, and RenderFrame() itself branches to the WebGPU encoder
-    // flow. (An early-return stub for WebGPU used to live here from before
-    // RenderFrame had a WebGPU path; it silently skipped all rendering.)
-
-    if (!camera) {
-        camera = defaultCamera;
-        if (!camera) return;
+    RenderList::Views views;
+#if FRUSTUM_CULLING_ON
+    views[RenderList::EYES].push_back(_shownCamera.GetViewFrustum());
+    // Mirrors and portals show this frame's list from other viewpoints, so what is in
+    // view there is drawn too.
+    for (const glm::mat4& view : renderer->GetAuxViewProjs())
+        views[RenderList::EYES].emplace_back(view);
+#else
+    views[RenderList::EYES].emplace_back(glm::mat4(0.0f));// sees everything
+#endif
+    // A light looks for itself: what is behind the camera can still throw a shadow
+    // in front of it.
+    if (_shownLight.castShadow) views[RenderList::SUN].emplace_back(_shownLight.GetProjectionViewMatrix(0));
+    for (const LightView& light : _shownPointLights) {
+        if (!light.castShadow) continue;
+        if (views[RenderList::LAMP].size() >= MAX_OMNI_LIGHTS) break;
+        constexpr float REACH = 400.0f;// as LightView::GetProjectionMatrix()
+        views[RenderList::LAMP].emplace_back(
+            glm::translate(glm::ortho(-REACH, REACH, -REACH, REACH, -REACH, REACH), -light.GetPosition())
+        );
     }
+    renderList.Watch(_shownCamera.GetEyePosition(), views);
 
-    const Frustum& frustum = camera->GetViewFrustum();
-
-    // Auxiliary views (portal recursion levels, water reflection) re-render
-    // this frame's queues from other viewpoints. Rather than disabling culling
-    // wholesale, keep anything visible in the main frustum OR any aux frustum
-    // (per-view culling — bounds the submitted set instead of drawing it all).
-    std::vector<Frustum> auxFrusta;
-    if (renderer) {
-        for (const glm::mat4& vp : renderer->GetAuxViewProjs())
-            auxFrusta.emplace_back(vp);
-    }
-
-    // Light frustum for shadow-only culling: a caster off-screen but inside
-    // the sun's ortho view still needs to reach ShadowPass, otherwise it
-    // silently stops casting shadows. Only the directional main light is
-    // considered — point/spot casters aren't in the shadow path today.
-    std::optional<Frustum> lightFrustum;
-    if (renderer) {
-        LightComponent* mainLight = GetMainLight();
-        if (mainLight && mainLight->castShadow) {
-            lightFrustum.emplace(mainLight->GetProjectionMatrix(0) * mainLight->GetViewMatrix());
-        }
-    }
-
-    // Submit render commands
-    int totalCount = 0;
-    int culledCount = 0;
-    for (auto r : renderables) {
-        totalCount++;
-        if (!r->gameObject->isActive) continue;
-
-        MeshHandle meshHandle = r->GetMesh();
-        if (!meshHandle.IsValid()) continue;
-        Mesh* mesh = AssetManager::Get().GetMeshPtr(meshHandle);
-        if (!mesh) continue;
-
-        // Frustum Culling
-        const auto& transform = r->gameObject->GetTransform();
-
-        // Portal surfaces are never frustum-culled: PortalPass needs the
-        // partner's draw (for its transform) even when that partner is behind
-        // the main camera — the common case for facing portal pairs. Without
-        // this, an off-screen partner would keep its pair's chain inactive.
-        bool isPortalSurface = false;
-        if (Material* mat = AssetManager::Get().ResolveMaterial(mesh->GetMaterial())) {
-            isPortalSurface = dynamic_cast<PortalMaterial*>(mat) != nullptr;
-        }
-
-        RenderCommand cmd{ .mesh = meshHandle, .material = r->GetMaterialHandle(), .transform = transform };
-
-        if (FRUSTUM_CULLING_ON && !isPortalSurface) {
-            ZoneScopedN("Frustum Culling");
-            const AABB& localBounds = mesh->GetBounds();
-            if (!localBounds.IsEmpty()) {
-                const AABB worldBounds = AABB::Transform(localBounds, transform);
-                bool visible = frustum.Intersects(worldBounds);
-                for (const Frustum& aux : auxFrusta) {
-                    if (visible) break;
-                    visible = aux.Intersects(worldBounds);
-                }
-                if (!visible) {
-                    // Off-screen but potentially a shadow caster: route to the
-                    // shadow-only queue if it's still in the light frustum, so
-                    // its shadow keeps landing in view. Culled entirely if the
-                    // light can't see it either.
-                    if (lightFrustum && lightFrustum->Intersects(worldBounds)) {
-                        renderer->SubmitShadowOnlyCommand(cmd);
-                    }
-                    culledCount++;
-                    continue;
-                }
-            }
-        }
-
-        renderer->SubmitCommand(cmd);
-    }
-
-    // Instanced clouds: one whole-cloud frustum test, then a single span command
-    // covering every instance. The world-instance cache and cloud AABB are
-    // owned by the component and live across the frame, satisfying
-    // RenderCommand::instances's lifetime contract.
-    for (auto* inst : instancers) {
-        totalCount++;
-        if (!inst->gameObject || !inst->gameObject->isActive) continue;
-        if (inst->InstanceCount() == 0) continue;
-        if (!inst->GetMesh().IsValid()) continue;
-
-        const std::vector<InstanceData>& worldInstances = inst->WorldInstances();
-        RenderCommand cmd{
-            .mesh = inst->GetMesh(),
-            .material = inst->GetMaterialHandle(),
-            // Anchor for the depth sort key — the GameObject origin. Per-instance
-            // transforms travel in the span below.
-            .transform = inst->gameObject->GetTransform(),
-            .instances = worldInstances.data(),
-            .instanceCount = static_cast<uint32_t>(worldInstances.size()),
-        };
-
-        if (FRUSTUM_CULLING_ON) {
-            ZoneScopedN("Frustum Culling (instancer)");
-            const AABB& worldBounds = inst->CloudBounds();
-            bool visible = frustum.Intersects(worldBounds);
-            for (const Frustum& aux : auxFrusta) {
-                if (visible) break;
-                visible = aux.Intersects(worldBounds);
-            }
-            if (!visible) {
-                if (lightFrustum && lightFrustum->Intersects(worldBounds)) {
-                    renderer->SubmitShadowOnlyCommand(cmd);
-                }
-                culledCount++;
-                continue;
-            }
-        }
-
-        renderer->SubmitCommand(cmd);
-    }
-
-    if (totalCount > 0) {
+    if (const uint32_t total = renderList.GetTotal()) {
         static int gframeCounter = 0;
         if (gframeCounter++ % 60 == 0) {
-            ConsoleSubsystem::Get()->Info(fmt::format("Culling: total {} culled {}", totalCount, culledCount));
+            ConsoleSubsystem::Get()->Info(
+                fmt::format("Culling: total {} culled {}", total, total - renderList.GetDrawn())
+            );
         }
     }
-
-    // TODO: migrate canvas drawables to use commands
-    // We are now using BatchRenderer2D inside CanvasPass::Execute,
-    // but the data collection happens here or we pass the list to Renderer.
-    // Actually, GraphicsSubsystem::Render calls renderer->RenderFrame(this, dt),
-    // and inside RenderFrame, it calls CanvasPass::Execute.
-    // So we should keep the list of sprites here, but we don't need to push quads manually anymore.
-    // The CanvasPass will iterate over canvasDrawables and call BatchRenderer2D::DrawQuad.
-
-    // However, the original code pushed quads to `canvasDrawList`.
-    // We should clear that list or stop using it.
-    // Let's stop using `canvasDrawList` and instead let `CanvasPass` access `canvasDrawables`.
 
     renderer->RenderFrame(this, dt);
 }
@@ -394,7 +324,7 @@ void GraphicsSubsystem::DrawImGui(float dt) {
             ImGui::Checkbox("Vignette", &pp->vignetteEnabled);
         }
 
-        ImGui::Text("Opaque Queue Size: %d", static_cast<int>(renderer->GetOpaqueQueue().size()));
+        ImGui::Text("Opaque Batches: %d", static_cast<int>(renderList.GetOpaque().size()));
 
 #ifdef AE_GPU_TIMER_ENABLED
         ImGui::Separator();
@@ -555,7 +485,6 @@ void GraphicsSubsystem::Reset() {
     directionalLights.clear();
     pointLights.clear();
     sunComponents.clear();
-    renderables.clear();
     instancers.clear();
 }
 
@@ -630,11 +559,6 @@ void GraphicsSubsystem::PushCanvasQuadTiled(
 }
 
 
-MeshRendererComponent* GraphicsSubsystem::RegisterMesh(MeshRendererComponent* mesh) {
-    renderables.push_back(mesh);
-    return mesh;
-}
-
 MeshInstancerComponent* GraphicsSubsystem::RegisterInstancer(MeshInstancerComponent* instancer) {
     instancers.push_back(instancer);
     return instancer;
@@ -689,13 +613,6 @@ void GraphicsSubsystem::UnregisterInstancer(MeshInstancerComponent* instancer) {
     auto it = std::find(instancers.begin(), instancers.end(), instancer);
     if (it != instancers.end()) {
         instancers.erase(it);
-    }
-}
-
-void GraphicsSubsystem::UnregisterMesh(MeshRendererComponent* mesh) {
-    auto it = std::find(renderables.begin(), renderables.end(), mesh);
-    if (it != renderables.end()) {
-        renderables.erase(it);
     }
 }
 

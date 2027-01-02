@@ -39,6 +39,7 @@ struct GpuBGLEntry {
         UnfilterableTexture,// texture_2d<f32>, non-filterable (e.g. rgba32float VAT data)
         Sampler,
         DepthTexture,// texture_depth_2d (e.g. shadow map)
+        DepthTextureCube,// texture_depth_cube (e.g. a point light's shadow map)
         ComparisonSampler,// sampler_comparison (for textureSampleCompare)
         UintTexture3D,// texture_3d<u32> (e.g. micro voxel volume, read via textureLoad)
     } kind = Kind::Uniform;
@@ -64,6 +65,9 @@ inline GpuBGLEntry gpuSampler(uint32_t b, WGPUShaderStage v = WGPUShaderStage_Fr
 }
 inline GpuBGLEntry gpuDepthTexture(uint32_t b, WGPUShaderStage v = WGPUShaderStage_Fragment) {
     return { b, v, GpuBGLEntry::Kind::DepthTexture, 0 };
+}
+inline GpuBGLEntry gpuDepthTextureCube(uint32_t b, WGPUShaderStage v = WGPUShaderStage_Fragment) {
+    return { b, v, GpuBGLEntry::Kind::DepthTextureCube, 0 };
 }
 inline GpuBGLEntry gpuCompareSampler(uint32_t b, WGPUShaderStage v = WGPUShaderStage_Fragment) {
     return { b, v, GpuBGLEntry::Kind::ComparisonSampler, 0 };
@@ -269,6 +273,11 @@ public:
         Multiply,// dst, 0
         Screen,// 1,     1-src
         Premultiplied,// 1,     1-src.a
+        PremultipliedAdditive,// 1, 1
+        PremultipliedMultiply,// dst, 1-src.a
+        Erase,// 0, 1-src.a
+        Min,
+        Max,
     };
 
     // Enable standard src-alpha / one-minus-src-alpha blending (kept for
@@ -288,6 +297,18 @@ public:
         _depthEnabled = true;
         _depthWrite = writeEnabled;
         _depthCompare = cmp;
+        return *this;
+    }
+
+    // With depth(): a buffer that also has a stencil part, and what to do with it.
+    GpuPipelineBuilder& stencil(WGPUTextureFormat format, const WGPUStencilFaceState& state) {
+        _depthFormat = format;
+        _stencil = state;
+        return *this;
+    }
+    // For pipelines that only touch the depth or stencil buffer.
+    GpuPipelineBuilder& noColor() {
+        _writesColor = false;
         return *this;
     }
 
@@ -338,9 +359,15 @@ private:
     bool _depthEnabled = false;
     bool _depthWrite = false;
     WGPUCompareFunction _depthCompare = WGPUCompareFunction_Less;
+    WGPUTextureFormat _depthFormat = WGPUTextureFormat_Depth32Float;
+    WGPUStencilFaceState _stencil{};
+    bool _writesColor = true;
     WGPUCullMode _cullMode = WGPUCullMode_None;
     bool _depthOnlyPipeline = false;
     uint32_t _sampleCount = 1;
 };
+
+// The factors of a blend mode, for pipelines made without the builder.
+WGPUBlendState GpuBlendStateOf(GpuPipelineBuilder::Blend blend);
 
 #endif// AE_USE_WEBGPU && __EMSCRIPTEN__

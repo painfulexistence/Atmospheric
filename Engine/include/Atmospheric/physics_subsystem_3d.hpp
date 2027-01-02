@@ -43,6 +43,8 @@ public:
     ~Physics3DSubsystem();
 
     void Init(Application* app) override;
+    // Puts the objects of bodies that have moved where the bodies are.
+    void MoveGameObjects();
     void Process(float dt) override;
     void DrawImGui(float dt) override;
     void Reset();
@@ -52,6 +54,7 @@ public:
 
     ColliderID CreateCollider(const Shape& shape);
     void DestroyCollider(ColliderID col);
+    btCollisionShape* GetCollider(ColliderID col) const;// nullptr if absent; owned by this subsystem
 
     bool Raycast(const glm::vec3& from, const glm::vec3& to, RaycastHit& hit);
     void SetGravity(const glm::vec3& acc);

@@ -33,3 +33,24 @@ target_link_libraries(net_tests PRIVATE Catch2::Catch2WithMain)
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 include(Catch)
 catch_discover_tests(net_tests)
+
+# The CPU halves of the batcher and of the 2D scene, and the transforms and the list of
+# things to draw of the 3D one, are free of the graphics stack too; they need only glm.
+find_package(glm CONFIG REQUIRED)
+add_executable(batch_tests
+    batch_geometry_test.cpp
+    scene_2d_test.cpp
+    transforms_test.cpp
+    render_list_test.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/src/batch_geometry.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/src/scene_2d.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/src/transforms.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/src/render_list.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/src/frustum.cpp
+)
+target_include_directories(batch_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/Engine/include
+    ${CMAKE_SOURCE_DIR}/Engine/include/Atmospheric
+)
+target_link_libraries(batch_tests PRIVATE Catch2::Catch2WithMain glm::glm)
+catch_discover_tests(batch_tests)

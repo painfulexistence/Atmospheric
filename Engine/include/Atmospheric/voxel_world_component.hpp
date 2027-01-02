@@ -7,7 +7,7 @@ class CameraComponent;
 
 // Adapts VoxelWorld (a plain streaming/meshing data class) to the component
 // lifecycle: creates the per-world VoxelMaterial in OnAttach, drives Update /
-// SubmitRenderCommands each tick from the main camera, and syncs the
+// Submit each tick from the main camera, and syncs the
 // world-owned palette selection onto the material so VoxelChunkPass can read
 // a live value off each render command.
 //

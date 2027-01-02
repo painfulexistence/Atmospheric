@@ -202,7 +202,7 @@ class PolyMerge : public Application {
             glm::vec2 posA = rbCur->GetPosition();
 
             for (auto* other : _shapes) {
-                if (!other->isActive) continue;
+                if (!other->IsActive()) continue;
                 if (visited.count(other)) continue;
                 auto* mc = other->GetComponent<MergeableComponent>();
                 if (!mc || mc->sides != sides) continue;

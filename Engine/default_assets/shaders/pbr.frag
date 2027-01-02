@@ -61,7 +61,7 @@ uniform float u_roughnessFactor;
 uniform float u_metallicFactor;
 uniform int u_useBlinnPhong;// 1 -> BlinnPhongMaterial (legacy specular); 0 -> PBR Cook-Torrance
 uniform sampler2D shadow_map_unit;
-uniform samplerCube omni_shadow_map_unit;
+uniform highp samplerCubeShadow omni_shadow_map_unit;
 uniform float time;
 
 // Image-based lighting: equirectangular HDR environment (Renderer::environmentMap).
@@ -97,11 +97,14 @@ vec3 FresnelSchlick(float nh, vec3 f0);
 
 vec3 SurfaceColor(vec3 base);
 
-float ShadowBias(vec3 norm, vec3 lightDir);
+// For a directional light: as far as the surface can rise between the
+// fragment and the corner of the filter kernel, one and a half texels away.
+// shadowFactor in renderer_wgsl.hpp does the same.
+float DirectionalShadowBias(vec3 norm, vec3 lightDir);
 
 float DirectionalShadow(vec3 shadowCoords, float bias);
 
-float PointShadow(vec3 shadowCoords, float bias);
+float PointShadow(vec3 fromLight, float nDotL);
 
 // Dispatch to the active shading model. BlinnPhongMaterial sets u_useBlinnPhong.
 vec3 EvalBRDF(vec3 norm, vec3 lightDir, vec3 viewDir, Surface surf) {
@@ -114,7 +117,7 @@ vec3 CalculateDirectionalLight(DirLight light, vec3 norm, vec3 viewDir, Surface 
 
     vec4 lightSpaceFragPos = light.ProjectionView * vec4(frag_pos, 1.0);
     vec3 lightSpaceFragCoords = lightSpaceFragPos.xyz / lightSpaceFragPos.w;
-    float shadow = float(light.cast_shadow) * DirectionalShadow(lightSpaceFragCoords * 0.5 + 0.5, ShadowBias(norm, lightDir));
+    float shadow = float(light.cast_shadow) * DirectionalShadow(lightSpaceFragCoords * 0.5 + 0.5, DirectionalShadowBias(norm, lightDir));
     vec3 radiance = light.diffuse * clamp(1.0 - shadow, 0.0, 1.0);
 
     return EvalBRDF(norm, lightDir, viewDir, surf) * radiance * clamp(dot(norm, lightDir), 0.0, 1.0);
@@ -125,7 +128,7 @@ vec3 CalculatePointLight(PointLight light, vec3 norm, vec3 viewDir, Surface surf
 
     float dist = distance(light.position, frag_pos);
     float attenuation = 1.0 / (dist * dist);
-    float shadow = float(light.cast_shadow) * PointShadow((frag_pos - light.position) / 400.0f, ShadowBias(norm, lightDir));
+    float shadow = float(light.cast_shadow) * PointShadow(frag_pos - light.position, dot(norm, lightDir));
     // intensity scales the photometric power (e.g. Quake light values arrive
     // normalized to 300 == 1.0); without it every point light was pinned to
     // the raw color at 1m, far too dim to read at room distances.
@@ -237,8 +240,11 @@ float SurfaceMetallic() {
     return clamp(texture(metallic_map_unit, tex_uv).r * u_metallicFactor, 0.0, 1.0);
 }
 
-float ShadowBias(vec3 norm, vec3 lightDir) {
-    return 0.0025 * (1.0 - abs(1.0 - 2.0 * abs(dot(norm, lightDir)))); //maximize when dot(norm, lightDir) = 0.5
+float DirectionalShadowBias(vec3 norm, vec3 lightDir) {
+    float cosine = clamp(dot(norm, lightDir), 0.05, 1.0);
+    float slope = sqrt(1.0 - cosine * cosine) / cosine;
+    float texel = 1.0 / float(textureSize(shadow_map_unit, 0).x);
+    return min(2.2 * texel * slope + 0.0002, 0.01);
 }
 
 float DirectionalShadow(vec3 shadowCoords, float bias) {
@@ -263,29 +269,27 @@ float DirectionalShadow(vec3 shadowCoords, float bias) {
     return shadow;
 }
 
-float PointShadow(vec3 shadowCoords, float bias) {
-    float depth = length(shadowCoords);
+// The map has distances, in units of 400 metres. The kernel is a square across the
+// ray, and the bias as far as the surface can rise within it, as for a directional
+// light. lampShadowFactor in renderer_wgsl.hpp does the same.
+float PointShadow(vec3 fromLight, float nDotL) {
+    float reach = length(fromLight);
+    float texel = 2.0 * reach / float(textureSize(omni_shadow_map_unit, 0).x);
+    float cosine = clamp(nDotL, 0.05, 1.0);
+    float slope = sqrt(1.0 - cosine * cosine) / cosine;
+    float bias = min(2.2 * texel * slope + 0.002 * reach + 0.005, 0.5);
+    vec3 ray = fromLight / reach;
+    vec3 side = normalize(cross(ray, abs(ray.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 up = cross(ray, side);
 
     float shadow = 0.0;
-    if (depth <= 1.0)
-    {
-        int samples = 0;
-        float texelSize = 1.0 / float(textureSize(omni_shadow_map_unit, 0).x);
-        for(int dx = -SHADOW_KERNEL_LEVEL; dx <= SHADOW_KERNEL_LEVEL; ++dx)
-        {
-            for(int dy = -SHADOW_KERNEL_LEVEL; dy <= SHADOW_KERNEL_LEVEL; ++dy)
-            {
-                for(int dz = -SHADOW_KERNEL_LEVEL; dz <= SHADOW_KERNEL_LEVEL; ++dz)
-                {
-                    vec3 samplePoint = shadowCoords + texelSize * vec3(dx, dy, dz);
-                    shadow += (depth - bias >= texture(omni_shadow_map_unit, samplePoint).r) ? 1.0 : 0.0;
-                    ++samples;
-                }
-            }
+    for (int dx = -SHADOW_KERNEL_LEVEL; dx <= SHADOW_KERNEL_LEVEL; ++dx) {
+        for (int dy = -SHADOW_KERNEL_LEVEL; dy <= SHADOW_KERNEL_LEVEL; ++dy) {
+            vec3 samplePoint = fromLight + texel * (float(dx) * side + float(dy) * up);
+            shadow += 1.0 - texture(omni_shadow_map_unit, vec4(samplePoint, (length(samplePoint) - bias) / 400.0));
         }
-        shadow /= float(samples);
     }
-    return shadow;
+    return shadow / 9.0;
 }
 
 void main() {

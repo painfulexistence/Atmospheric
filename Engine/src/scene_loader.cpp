@@ -449,7 +449,7 @@ GameObject* SceneLoader::ParseNodeTree(
 
     // Set parent relationship
     if (parent) {
-        go->parent = parent;
+        go->SetParent(parent);
     }
 
     // Track in result

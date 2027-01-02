@@ -120,7 +120,7 @@ public:
     bool HasMesh(const std::string& name) const;// non-throwing existence check
     Mesh* GetMeshPtr(MeshHandle handle) const;
     // Registers an externally-owned mesh (e.g. a unique_ptr<Mesh> held by a
-    // voxel chunk) so it gets a handle usable in RenderCommand/queue sorting.
+    // voxel chunk) so it gets a handle the render list can use.
     // AssetManager does NOT take ownership; call UnregisterMesh before the
     // owner destroys the mesh.
     MeshHandle RegisterMesh(Mesh* mesh);

@@ -106,4 +106,18 @@ void GPUBuffer::Draw(CommandEncoder* enc, PrimitiveTopology /*topology*/) const 
         wgpuRenderPassEncoderDraw(pass, static_cast<uint32_t>(_vertexCount), instances, 0, 0);
     }
 }
+
+void GPUBuffer::DrawWith(WGPUBuffer instances, uint32_t first, uint32_t count, CommandEncoder* enc) const {
+    auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
+    if (!gpuEnc || !gpuEnc->pass || !_vertexBuffer || !instances) return;
+    WGPURenderPassEncoder pass = gpuEnc->pass;
+    wgpuRenderPassEncoderSetVertexBuffer(pass, 0, _vertexBuffer, 0, WGPU_WHOLE_SIZE);
+    wgpuRenderPassEncoderSetVertexBuffer(pass, 1, instances, 0, WGPU_WHOLE_SIZE);
+    if (_hasIndices) {
+        wgpuRenderPassEncoderSetIndexBuffer(pass, _indexBuffer, WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE);
+        wgpuRenderPassEncoderDrawIndexed(pass, static_cast<uint32_t>(_indexCount), count, 0, 0, first);
+    } else {
+        wgpuRenderPassEncoderDraw(pass, static_cast<uint32_t>(_vertexCount), count, 0, first);
+    }
+}
 #endif// AE_USE_WEBGPU && __EMSCRIPTEN__

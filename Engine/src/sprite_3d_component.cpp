@@ -434,25 +434,25 @@ void Sprite3DComponent::DrawMesh(BatchRenderer2D* renderer, const glm::mat4& tra
 }
 
 void Sprite3DComponent::Draw(BatchRenderer2D* renderer) {
-    glm::vec3 pos = gameObject->GetPosition();
-    glm::vec3 scale = gameObject->GetScale();
+    const glm::mat4& world = gameObject->GetShownTransform();
+    const glm::vec3 pos(world[3]);
+    const glm::vec3 scale(
+        glm::length(glm::vec3(world[0])), glm::length(glm::vec3(world[1])), glm::length(glm::vec3(world[2]))
+    );
 
     auto* graphics = GraphicsSubsystem::Get();
-    auto* camera = graphics->GetMainCamera();
 
     glm::mat4 transform;
 
-    if (_billboardMode != BillboardMode::None && camera) {
+    if (_billboardMode != BillboardMode::None) {
         // Active eye = mirrored camera while rendering the reflection RT, so
         // billboards face correctly there too (not just the main view).
         glm::vec3 cameraPos = graphics->GetActiveEyePosition();
         transform = CalculateBillboardMatrix(pos, cameraPos);
     } else {
-        glm::vec3 rot = gameObject->GetRotation();
-        transform = glm::translate(glm::mat4(1.0f), pos);
-        transform = glm::rotate(transform, rot.x, glm::vec3(1.0f, 0.0f, 0.0f));
-        transform = glm::rotate(transform, rot.y, glm::vec3(0.0f, 1.0f, 0.0f));
-        transform = glm::rotate(transform, rot.z, glm::vec3(0.0f, 0.0f, 1.0f));
+        transform = world;
+        for (int axis = 0; axis < 3; ++axis)
+            if (scale[axis] > 0.0f) transform[axis] /= scale[axis];
     }
 
     glm::vec2 finalSize = _size * glm::vec2(scale.x, scale.y);
