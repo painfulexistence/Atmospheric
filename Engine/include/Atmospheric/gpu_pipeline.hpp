@@ -296,6 +296,18 @@ public:
         return *this;
     }
 
+    // With depth(): a buffer that also has a stencil part, and what to do with it.
+    GpuPipelineBuilder& stencil(WGPUTextureFormat format, const WGPUStencilFaceState& state) {
+        _depthFormat = format;
+        _stencil = state;
+        return *this;
+    }
+    // For pipelines that only touch the depth or stencil buffer.
+    GpuPipelineBuilder& noColor() {
+        _writesColor = false;
+        return *this;
+    }
+
     // Default is None (double-sided). Front/Back must be requested explicitly.
     // This differs from OpenGL's default glCullFace(GL_BACK) — 3D world passes
     // that expect back-face culling must call .cull(WGPUCullMode_Back) or
@@ -343,6 +355,9 @@ private:
     bool _depthEnabled = false;
     bool _depthWrite = false;
     WGPUCompareFunction _depthCompare = WGPUCompareFunction_Less;
+    WGPUTextureFormat _depthFormat = WGPUTextureFormat_Depth32Float;
+    WGPUStencilFaceState _stencil{};
+    bool _writesColor = true;
     WGPUCullMode _cullMode = WGPUCullMode_None;
     bool _depthOnlyPipeline = false;
     uint32_t _sampleCount = 1;

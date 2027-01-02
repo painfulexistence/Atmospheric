@@ -52,6 +52,9 @@ static void CreateApplication(val options) {
         .vsync = false,// the page paces the frames
         .windowSamples = GetOr(options, "antialias", false) ? 4 : 0,
         .enableAudio = true,
+        // Neither can be used from JavaScript, and both take time in every frame.
+        .enableImGui = false,
+        .enableRmlUi = false,
         .preset = "3D",
     });
     IgnoreKeysTypedIntoThePage();
@@ -64,8 +67,8 @@ static void DestroyApplication() {
     gsApp.reset();
 }
 
-static void Step(float dt) {
-    gsApp->Step(dt);
+static void Step(float dt, bool isDrawn) {
+    gsApp->Step(dt, isDrawn);
 }
 
 static void Resize(int width, int height) {

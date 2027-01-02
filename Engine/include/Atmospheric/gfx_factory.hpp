@@ -108,7 +108,7 @@ public:
     static uint32_t GetDrawFramebuffer(TextureHandle id);
     // OpenGL: brings what was drawn with more samples into the texture itself.
     static void ResolveCanvasTexture(TextureHandle id);
-    // OpenGL: gives the draw framebuffer, which must be bound, a depth buffer. It is
+    // OpenGL: gives the draw framebuffer, which must be bound, a depth and stencil buffer. It is
     // cleared when it holds nothing of use.
     static void UseCanvasDepth(TextureHandle id);
     // What is in the depth buffer of a canvas texture is no longer wanted: call it when
@@ -161,7 +161,7 @@ public:
         WGPUTexture texture = nullptr;
         WGPUTexture multisampled = nullptr;// to draw on, with `texture` to resolve to
         uint32_t samples = 1;
-        WGPUTexture depth = nullptr;// Depth32Float, when asked for
+        WGPUTexture depth = nullptr;// Depth24PlusStencil8, when asked for
         bool clearDepth = false;// it holds nothing of use
     };
     static CanvasAttachments GetCanvasAttachments(TextureHandle id, bool withDepth);

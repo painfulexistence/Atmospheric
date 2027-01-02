@@ -123,7 +123,9 @@ struct VOut {
 
     // By what the pass draws on and the blend mode: see _getOrCreatePipeline.
     std::unordered_map<uint64_t, WGPURenderPipeline> _pipelines;
-    WGPURenderPipeline _getOrCreatePipeline(const CanvasShaders::PassFormat& format, BlendMode blend);
+    WGPURenderPipeline _getOrCreatePipeline(
+        const CanvasShaders::PassFormat& format, BlendMode blend, CanvasMaskStep maskStep = CanvasMaskStep::Draw
+    );
     // Makes `texture` one of this kind, if it is not already; the contents are not kept.
     void _reserveTexture(WGPUTexture& texture, const WGPUTextureDescriptor& desc);
     static const std::vector<GpuVertexAttr>& _quadAttrs();

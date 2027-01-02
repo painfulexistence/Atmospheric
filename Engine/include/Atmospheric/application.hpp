@@ -47,6 +47,8 @@ struct AppConfig {
     bool vsync = true;
     int windowSamples = 4;// MSAA of the window itself (UI edges); 0 = off. OpenGL only.
     bool enableAudio = true;
+    bool enableImGui = true;// the editor of debug builds needs it
+    bool enableRmlUi = true;
     bool enableGraphics3D = true;
     bool enablePhysics3D = true;
     float fixedTimeStep = FIXED_TIME_STEP;
@@ -98,7 +100,9 @@ public:
     // Run() in two halves, for a host that owns the loop (the JavaScript
     // frontend steps the engine from the page's requestAnimationFrame).
     void Start();// initialise every subsystem, then OnInit()
-    void Step(float dt);// update, render and present one frame
+    // Updates, renders and presents one frame. When the host knows that the picture
+    // would be the same, it can leave out the drawing, and what is shown stays.
+    void Step(float dt, bool isDrawn = true);
 
     void DestroyEntities();
 

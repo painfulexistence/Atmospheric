@@ -46,7 +46,8 @@ for VARIANT in "${VARIANTS[@]}"; do
         -DVCPKG_OVERLAY_TRIPLETS="$ROOT/triplets" \
         -DVCPKG_TARGET_TRIPLET=wasm32-emscripten \
         -DVCPKG_INSTALLED_DIR="$BUILD/vcpkg_installed" \
-        -DCMAKE_BUILD_TYPE=MinSizeRel \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_FLAGS=-msimd128 \
         -DAE_BUILD_EXAMPLES=OFF \
         -DAE_USE_TINYUSDZ=OFF \
         -DAE_USE_WEBGPU=$WEBGPU \

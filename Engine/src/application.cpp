@@ -247,7 +247,7 @@ Application::Application(AppConfig config) : _config(config) {
             .samples = config.windowSamples,
         });// Multi-window not supported now
         _window->Init();
-        _window->InitImGui();
+        if (config.enableImGui) _window->InitImGui();
     }
 
     // Construct subsystems in dependency order (matches member declaration
@@ -267,7 +267,7 @@ Application::Application(AppConfig config) : _config(config) {
 
     PushLayer(new GameLayer(this));
 #ifndef NDEBUG
-    if (!config.headless) {
+    if (!config.headless && config.enableImGui) {
         auto* editorLayer = new EditorLayer(this);
         _editorLayer = editorLayer;
         PushLayer(editorLayer);
@@ -781,7 +781,7 @@ void Application::RegisterComponents() {
 Application::~Application() {
     if (s_instance == this) s_instance = nullptr;
     ENGINE_LOG("Exiting...");
-    if (_window) _window->DeinitImGui();
+    if (_window && _config.enableImGui) _window->DeinitImGui();
 
     _entities.clear();
 
@@ -822,19 +822,25 @@ void Application::Start() {
         // re-sets this flag itself.)
         _sceneReady = true;
     } else {
-        auto windowSize = _window->GetLogicalSize();
-        RmlUiManager::Get()->Initialize(windowSize.width, windowSize.height, _graphics->renderer.get());
-
-        _transition.Init();
+        if (_config.enableRmlUi) {
+            auto windowSize = _window->GetLogicalSize();
+            RmlUiManager::Get()->Initialize(windowSize.width, windowSize.height, _graphics->renderer.get());
+            _transition.Init();
+        }
     }
 
     OnInit();
 }
 
-void Application::Step(float dt) {
-    _window->BeginImGuiFrame();
+void Application::Step(float dt, bool isDrawn) {
+    if (!isDrawn) {
+        Update({ GetClock(), GetWindowTime(), dt });
+        _clock++;
+        return;
+    }
+    if (_config.enableImGui) _window->BeginImGuiFrame();
     RunFrame(GetWindowTime(), dt);
-    _window->EndImGuiFrame();
+    if (_config.enableImGui) _window->EndImGuiFrame();
     _window->SwapBuffers();
 }
 

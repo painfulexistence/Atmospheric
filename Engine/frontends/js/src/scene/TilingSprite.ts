@@ -3,7 +3,7 @@ import { Matrix } from '../maths/Matrix.js';
 import { ObservablePoint, type PointData } from '../maths/Point.js';
 import type { DisplayList } from '../renderer/DisplayList.js';
 import { Texture, type TextureSourceLike, type UVs } from '../textures/Texture.js';
-import { type BlendMode, applyOptions } from './Container.js';
+import { type BlendMode, type DestroyOptions, SPECIAL_DRAWING, applyOptions } from './Container.js';
 import type { SpriteOptions } from './Sprite.js';
 import { AnchoredView } from './ViewContainer.js';
 
@@ -20,10 +20,10 @@ export class TilingSprite extends AnchoredView {
     private _width = 256;
     private _height = 256;
     private readonly _bounds = new Bounds();
-    readonly _tilePosition = new ObservablePoint(() => {});
-    readonly _tileScale = new ObservablePoint(() => {}, 1, 1);
-    tileRotation = 0;
-    applyAnchorToTexture = false;
+    readonly _tilePosition = new ObservablePoint(() => this._stale());
+    readonly _tileScale = new ObservablePoint(() => this._stale(), 1, 1);
+    private _tileRotation = 0;
+    private _applyAnchorToTexture = false;
 
     constructor(options: TilingSpriteOptions | Texture = Texture.EMPTY, width?: number, height?: number) {
         super();
@@ -43,7 +43,31 @@ export class TilingSprite extends AnchoredView {
         return this._texture;
     }
     set texture(value: Texture) {
+        this._texture.off('update', this._stale, this);
         this._texture = value ?? Texture.EMPTY;
+        this._texture.on('update', this._stale, this);
+        this._stale();
+    }
+
+    protected override onViewChange(): void {
+        this._stale();
+    }
+
+    get tileRotation(): number {
+        return this._tileRotation;
+    }
+    set tileRotation(value: number) {
+        this._tileRotation = value;
+        // Its edges are cut with a mask.
+        this._setSpecial(SPECIAL_DRAWING, value !== 0);
+        this._stale();
+    }
+    get applyAnchorToTexture(): boolean {
+        return this._applyAnchorToTexture;
+    }
+    set applyAnchorToTexture(value: boolean) {
+        this._applyAnchorToTexture = value;
+        this._stale();
     }
 
     get tilePosition(): ObservablePoint {
@@ -67,17 +91,20 @@ export class TilingSprite extends AnchoredView {
     }
     override set width(value: number) {
         this._width = value;
+        this._stale();
     }
     override get height(): number {
         return this._height;
     }
     override set height(value: number) {
         this._height = value;
+        this._stale();
     }
     override setSize(value: number | { width: number; height?: number }, height?: number): void {
         const size = typeof value === 'object' ? value : { width: value, height };
         this._width = size.width;
         this._height = size.height ?? size.width;
+        this._stale();
     }
 
     get bounds(): Bounds {
@@ -148,6 +175,12 @@ export class TilingSprite extends AnchoredView {
             }
         }
         if (turned) list.popMask();
+    }
+
+    override destroy(options: DestroyOptions = false): void {
+        if (this.destroyed) return;
+        this._texture.off('update', this._stale, this);
+        super.destroy(options);
     }
 }
 

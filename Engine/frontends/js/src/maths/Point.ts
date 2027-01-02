@@ -43,10 +43,10 @@ const shared = new Point();
 export class ObservablePoint implements PointData {
     _x: number;
     _y: number;
-    private readonly onChange: () => void;
+    readonly _onChange: () => void;
 
     constructor(onChange: () => void, x = 0, y = 0) {
-        this.onChange = onChange;
+        this._onChange = onChange;
         this._x = x;
         this._y = y;
     }
@@ -57,7 +57,7 @@ export class ObservablePoint implements PointData {
     set x(value: number) {
         if (this._x === value) return;
         this._x = value;
-        this.onChange();
+        this._onChange();
     }
 
     get y(): number {
@@ -66,14 +66,14 @@ export class ObservablePoint implements PointData {
     set y(value: number) {
         if (this._y === value) return;
         this._y = value;
-        this.onChange();
+        this._onChange();
     }
 
     set(x = 0, y = x): this {
         if (this._x !== x || this._y !== y) {
             this._x = x;
             this._y = y;
-            this.onChange();
+            this._onChange();
         }
         return this;
     }

@@ -10,6 +10,8 @@
 #include <array>
 #include <fmt/format.h>
 #include <glm/gtc/matrix_transform.hpp>
+#include <optional>
+#include <unordered_map>
 #include <utility>
 
 struct BatchRenderer2D::Renderer2DData {
@@ -55,6 +57,9 @@ struct BatchRenderer2D::Renderer2DData {
     bool isInTexture = false;
     CanvasTarget target;// while isInTexture
     bool isScreenDepthReady = false;
+    CanvasMaskState mask;
+    std::unordered_map<uint32_t, uint32_t> maskCounts;// by texture; 0 is the output
+    std::optional<BlendMode> appliedBlendMode;// OpenGL
     TextureHandle copyTexture;// holds a copy of the screen while it is turned over
     glm::ivec2 copySize = glm::ivec2(0);
 
@@ -228,6 +233,8 @@ void BatchRenderer2D::BeginBatch(const glm::mat4& viewProj, const Output& output
     m_Data->passProjection = viewProj;
     m_Data->passOutput = output;
     m_Data->isScreenDepthReady = false;
+    m_Data->maskCounts.clear();
+    m_Data->appliedBlendMode.reset();
     m_Data->textureShader = AssetManager::Get().GetShader("canvas");// Or "batch_2d"
     m_Data->textureShader->Activate();
 
@@ -246,7 +253,15 @@ void BatchRenderer2D::BeginBatch(const glm::mat4& viewProj, const Output& output
 void BatchRenderer2D::EndBatch() {
     ResetTarget();
     Flush();
+    UseMask({});
+    LeaveShaders();
     glBlendEquation(GL_FUNC_ADD);// the only mode the other passes know
+}
+
+void BatchRenderer2D::BeginCommands(const glm::mat4& viewProj) {
+    m_Data->passProjection = viewProj;
+    m_Data->maskCounts.clear();
+    StartBatch();
 }
 
 void BatchRenderer2D::StartBatch() {
@@ -266,6 +281,7 @@ void BatchRenderer2D::Flush() {
         return;
     }
 
+    LeaveShaders();
     // The element buffer binding belongs to the bound VAO: bind ours first, or
     // whatever VAO the caller left bound gets our index buffer.
     glBindVertexArray(m_Data->quadVao);
@@ -280,7 +296,7 @@ void BatchRenderer2D::Flush() {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_Data->quadIbo);
     glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, indexDataSize, m_Data->quadIndexBufferBase.get());
 
-    ApplyBlendMode(m_Data->currentBlendMode);
+    UseBlendMode();
 
     // Bind textures
     for (uint32_t i = 0; i < m_Data->textureSlotIndex; i++) {
@@ -308,6 +324,7 @@ void BatchRenderer2D::Reserve(size_t vertexCount, size_t indexCount) {
 }
 
 void BatchRenderer2D::CloseBatch() {
+    const size_t first = m_Data->closedCommands.size();
     AppendDrawCommands(
         m_Data->quadVertexBufferBase.get(),
         static_cast<uint32_t>(m_Data->quadVertexBufferPtr - m_Data->quadVertexBufferBase.get()),
@@ -318,6 +335,8 @@ void BatchRenderer2D::CloseBatch() {
         m_Data->currentBlendMode,
         m_Data->closedCommands
     );
+    for (size_t i = first; i < m_Data->closedCommands.size(); ++i)
+        m_Data->closedCommands[i].mask = m_Data->mask;
     StartBatch();
 }
 
@@ -751,10 +770,14 @@ void BatchRenderer2D::DrawGeometry(
 
 void BatchRenderer2D::SetTarget(const CanvasTarget& target) {
     LeaveTarget();
+    UseMask({});
     m_Data->isInTexture = true;
     m_Data->target = target;
+    uint32_t& masks = m_Data->maskCounts[target.textureID];
+    if (target.clear) masks = 0;
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         m_Data->closedCommands.emplace_back().target = std::make_shared<CanvasTarget>(target);
+        UseMask({ .reference = masks });
         return;
     }
 
@@ -778,30 +801,37 @@ void BatchRenderer2D::SetTarget(const CanvasTarget& target) {
     m_Data->textureShader->SetUniform(
         "Projection", glm::ortho(target.origin.x, end.x, target.origin.y, end.y, -1.0f, 1.0f)
     );
+    UseMask({ .reference = masks });
 }
 
 void BatchRenderer2D::ResetTarget() {
     if (!m_Data->isInTexture) return;
     LeaveTarget();
+    UseMask({});
     m_Data->isInTexture = false;
+    const uint32_t masks = m_Data->maskCounts[0];
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         m_Data->closedCommands.emplace_back().target = std::make_shared<CanvasTarget>();
+        UseMask({ .reference = masks });
         return;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, m_Data->passOutput.framebuffer);
     glViewport(0, 0, m_Data->passOutput.size.x, m_Data->passOutput.size.y);
     if (m_Data->passOutput.testsDepth) glEnable(GL_DEPTH_TEST);
     m_Data->textureShader->SetUniform("Projection", m_Data->passProjection);
+    UseMask({ .reference = masks });
 }
 
 void BatchRenderer2D::LeaveTarget() {
     Flush();
+    LeaveShaders();
     if (m_Data->isInTexture && GfxFactory::GetBackend() == GfxBackend::OpenGL)
         GfxFactory::ResolveCanvasTexture(m_Data->target.textureID);
 }
 
 void BatchRenderer2D::CopyTarget(const CanvasCopy& copy) {
     Flush();
+    LeaveShaders();
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         m_Data->closedCommands.emplace_back().copy = std::make_shared<CanvasCopy>(copy);
         return;
@@ -859,19 +889,95 @@ void BatchRenderer2D::CopyTarget(const CanvasCopy& copy) {
     CheckBatchErrors("CopyTarget");
 }
 
+void BatchRenderer2D::UseMask(CanvasMaskState state) {
+    if (state == m_Data->mask) return;
+    Flush();
+    m_Data->mask = state;
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) return;
+
+    const auto reference = static_cast<GLint>(state.reference);
+    const bool isDrawing = state.step == CanvasMaskStep::Draw;
+    const GLboolean writesColor = isDrawing ? GL_TRUE : GL_FALSE;
+    glColorMask(writesColor, writesColor, writesColor, writesColor);
+    if (isDrawing && reference == 0) {
+        glDisable(GL_STENCIL_TEST);
+        return;
+    }
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(state.step == CanvasMaskStep::Restore ? GL_LESS : GL_EQUAL, reference, 0xff);
+    glStencilOp(
+        GL_KEEP,
+        GL_KEEP,
+        isDrawing                              ? GL_KEEP
+        : state.step == CanvasMaskStep::Add    ? GL_INCR
+        : state.step == CanvasMaskStep::Remove ? GL_DECR
+                                               : GL_REPLACE
+    );
+}
+
+void BatchRenderer2D::DrawCover() {
+    std::array<glm::vec2, 4> corners;
+    const CanvasTarget& target = m_Data->target;
+    const glm::mat4 toWorld = glm::inverse(m_Data->passProjection);
+    for (int i = 0; i < 4; ++i) {
+        const glm::vec2 side(i == 1 || i == 2, i >= 2);
+        if (m_Data->isInTexture) {
+            corners[i] = target.origin + target.extent * side;
+        } else {
+            const glm::vec4 p = toWorld * glm::vec4(side * 2.0f - 1.0f, 0.0f, 1.0f);
+            corners[i] = glm::vec2(p) / p.w;
+        }
+    }
+    std::vector<BatchVertex> vertices;
+    for (const glm::vec2& corner : corners)
+        vertices.push_back({ .position = glm::vec3(corner, 0.0f), .color = glm::vec4(1.0f), .uv = glm::vec2(0.5f) });
+    DrawGeometry(vertices, { 0, 1, 2, 0, 2, 3 }, 0, glm::mat4(1.0f));
+}
+
+void BatchRenderer2D::PushMask(
+    const std::vector<BatchVertex>& vertices, const std::vector<uint32_t>& indices, bool isInverse
+) {
+    Flush();
+    if (GfxFactory::GetBackend() == GfxBackend::OpenGL) PrepareDepth();
+    uint32_t& count = m_Data->maskCounts[m_Data->isInTexture ? m_Data->target.textureID : 0];
+    UseMask({ CanvasMaskStep::Add, count });
+    count++;
+    if (isInverse) {
+        DrawCover();
+        UseMask({ CanvasMaskStep::Remove, count });
+    }
+    DrawGeometry(vertices, indices, 0, glm::mat4(1.0f));
+    UseMask({ .reference = count });
+}
+
+void BatchRenderer2D::PopMask() {
+    uint32_t& count = m_Data->maskCounts[m_Data->isInTexture ? m_Data->target.textureID : 0];
+    if (count == 0) return;
+    count--;
+    UseMask({ CanvasMaskStep::Restore, count });
+    DrawCover();
+    UseMask({ .reference = count });
+}
+
+void BatchRenderer2D::PrepareDepth() {
+    const Output& output = m_Data->passOutput;
+    if (m_Data->isInTexture) {
+        GfxFactory::UseCanvasDepth(m_Data->target.textureID);
+    } else if (!m_Data->isScreenDepthReady) {
+        glDepthMask(GL_TRUE);
+        glClear(GL_STENCIL_BUFFER_BIT | (output.isScreen ? GL_DEPTH_BUFFER_BIT : 0));
+        m_Data->isScreenDepthReady = true;
+    }
+    glDepthMask(output.testsDepth ? GL_FALSE : GL_TRUE);
+}
+
 void BatchRenderer2D::UseDrawState(const CanvasShaderDraw& draw, bool isOn) {
     const Output& output = m_Data->passOutput;
     const bool isInTexture = m_Data->isInTexture;
     if (draw.flags & DRAW_TEST_DEPTH) {
         const bool testsAnyway = output.testsDepth && !isInTexture;
         if (isOn) {
-            if (isInTexture) {
-                GfxFactory::UseCanvasDepth(m_Data->target.textureID);
-            } else if (output.isScreen && !m_Data->isScreenDepthReady) {
-                glDepthMask(GL_TRUE);
-                glClear(GL_DEPTH_BUFFER_BIT);
-                m_Data->isScreenDepthReady = true;
-            }
+            PrepareDepth();
             glEnable(GL_DEPTH_TEST);
             glDepthMask(draw.flags & DRAW_WRITE_DEPTH ? GL_TRUE : GL_FALSE);
         } else {
@@ -909,17 +1015,28 @@ void BatchRenderer2D::DrawShader(const CanvasShaderDraw& draw) {
         BatchDrawCommand& command = m_Data->closedCommands.emplace_back();
         command.shader = std::make_shared<CanvasShaderDraw>(draw);
         command.blendMode = m_Data->currentBlendMode;
+        command.mask = m_Data->mask;
         return;
     }
-    ApplyBlendMode(m_Data->currentBlendMode);
+    UseBlendMode();
     UseDrawState(draw, true);
     m_Data->shaders.Draw(draw);
     UseDrawState(draw, false);
-    m_Data->textureShader->Activate();
+}
+
+void BatchRenderer2D::LeaveShaders() {
+    if (m_Data->shaders.Leave()) m_Data->textureShader->Activate();
+}
+
+void BatchRenderer2D::UseBlendMode() {
+    if (m_Data->appliedBlendMode == m_Data->currentBlendMode) return;
+    ApplyBlendMode(m_Data->currentBlendMode);
+    m_Data->appliedBlendMode = m_Data->currentBlendMode;
 }
 
 std::vector<BatchDrawCommand> BatchRenderer2D::DrainToCommands() {
     ResetTarget();
+    UseMask({});
     CloseBatch();
     return std::exchange(m_Data->closedCommands, {});
 }

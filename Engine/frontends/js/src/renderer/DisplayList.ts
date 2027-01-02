@@ -3,7 +3,6 @@ import { Matrix } from '../maths/Matrix.js';
 import type { BlendMode, Container } from '../scene/Container.js';
 import type { TextureSource } from '../textures/TextureSource.js';
 import type { Texture, UVs } from '../textures/Texture.js';
-import { TexturePool } from '../textures/TexturePool.js';
 import { warnOnce } from '../utils.js';
 import type { Geometry } from './Geometry.js';
 import type { Renderer } from './Renderer.js';
@@ -15,12 +14,13 @@ import { type Given, encodeShader } from './encodeShader.js';
 // Keep the operations in step with stage_drawable.hpp.
 const QUAD = 1;
 const GEOMETRY = 2;
-const CLIP_PUSH = 3;
-const CLIP_POP = 4;
+const MASK_PUSH = 3;
+const MASK_POP = 4;
 const TARGET_PUSH = 5;
 const TARGET_POP = 6;
 const SHADER = 7;
 const COPY = 8;
+const BRANCH = 9;
 
 /** The engine's BlendMode (batch_renderer_2d.hpp), for colours multiplied by alpha. */
 const BLEND_MODES: Record<string, number> = {
@@ -38,14 +38,13 @@ const BLEND_MODES: Record<string, number> = {
     max: 10,
 };
 
-function blendModeId(mode: BlendMode): number {
+export function blendModeId(mode: BlendMode): number {
     const id = BLEND_MODES[mode];
     if (id !== undefined) return id;
     warnOnce(`Blend mode "${mode}" is drawn as "normal".`);
     return 5;
 }
 
-const UNMOVED = new Matrix();
 
 /** What is being drawn on: the canvas, or a texture. */
 export interface ListTarget {
@@ -73,9 +72,7 @@ export class DisplayList {
     private floats = new Float32Array(this.words.buffer);
     length = 0;
     target!: ListTarget;
-    private readonly outer: { target: ListTarget; masks: number }[] = [];
-    /** How many masks are in force on the target. */
-    masks = 0;
+    private readonly outer: ListTarget[] = [];
 
     constructor(readonly renderer: Renderer) {
         this.begin(1, 1, 1);
@@ -88,7 +85,6 @@ export class DisplayList {
     /** Starts over, for a canvas of this size. */
     begin(width: number, height: number, scale: number): void {
         this.length = 0;
-        this.masks = 0;
         this.outer.length = 0;
         const size = { x: 0, y: 0, width, height, pixelWidth: width, pixelHeight: height };
         this.target = { source: null, ...size, scale, antialias: this.renderer.antialias } as ListTarget;
@@ -97,10 +93,9 @@ export class DisplayList {
 
     /** Until popTarget, draws into a texture. With `clear`, all of it is filled with that colour first. */
     pushTarget(target: Omit<ListTarget, 'root'>, root: ListTarget | null, clear: ArrayLike<number> | null): void {
-        this.outer.push({ target: this.target, masks: this.masks });
+        this.outer.push(this.target);
         this.target = target as ListTarget;
         this.target.root = root ?? this.target;
-        this.masks = 0;
         const id = this.renderer._targetId(target.source!);
         let i = this.reserve(13);
         const { words, floats } = this;
@@ -117,9 +112,7 @@ export class DisplayList {
     }
 
     popTarget(): void {
-        const { target, masks } = this.outer.pop()!;
-        this.target = target;
-        this.masks = masks;
+        this.target = this.outer.pop()!;
         this.words[this.reserve(1)] = TARGET_POP;
     }
 
@@ -157,46 +150,11 @@ export class DisplayList {
         given: (target: ListTarget) => Given,
         state?: State,
     ): void {
-        if (this.masks) {
-            // Masks cut triangles before they are drawn, and these are only known to the
-            // shader: draw it apart, and then its picture under the masks.
-            this.wholeApart(blend, () => this.shader(shader, geometry, 'none', given, state));
-            return;
-        }
         const encoded = encodeShader(this.renderer, shader, geometry, blendModeId(blend), given(this.target), state);
         if (!encoded) return;
         const at = this.reserve(1 + encoded.length);
         this.words[at] = SHADER;
         this.words.set(encoded, at + 1);
-    }
-
-    /** `apart` for all that is being drawn on. */
-    wholeApart(blend: BlendMode, draw: () => void): void {
-        const { x, y, width, height, pixelWidth, antialias } = this.target;
-        this.apart(x, y, width, height, pixelWidth / width, blend, draw, antialias);
-    }
-
-    /** Draws a rectangle of the scene into a texture of its own, and then that. */
-    apart(
-        x: number,
-        y: number,
-        width: number,
-        height: number,
-        resolution: number,
-        blend: BlendMode,
-        draw: (into: Texture) => void,
-        antialias = false,
-    ): void {
-        const texture = TexturePool.getOptimalTexture({ width, height, resolution, antialias });
-        const pixelWidth = Math.ceil(width * resolution - 1e-6);
-        const pixelHeight = Math.ceil(height * resolution - 1e-6);
-        const area = { x, y, width: pixelWidth / resolution, height: pixelHeight / resolution, pixelWidth, pixelHeight };
-        const { scale, root } = this.target;
-        this.pushTarget({ source: texture.source, ...area, scale, antialias }, root, [0, 0, 0, 0]);
-        draw(texture);
-        this.popTarget();
-        this.quad(texture.source, UNMOVED, x, y, x + width, y + height, texture.uvs, 0xffffff, 1, blend);
-        TexturePool.returnTexture(texture);
     }
 
     private reserve(count: number): number {
@@ -257,6 +215,31 @@ export class DisplayList {
         floats[i++] = uvs.y3;
     }
 
+    /** The children of a container that the engine has ready (SceneLink): a run of them between two drawn apart. */
+    branch(root: number, run: number, world: Matrix, tint: number, alpha: number): void {
+        const { source, x, y, width, height } = this.target;
+        // OpenGL draws the first row of a texture at the bottom.
+        const up = source && this.renderer.name === 'webgl' ? 1 : -1;
+        const scaleX = 2 / width;
+        const scaleY = (2 * up) / height;
+        let i = this.reserve(14);
+        const { words, floats } = this;
+        words[i++] = BRANCH;
+        words[i++] = root;
+        words[i++] = run;
+        words[i++] = packColor(tint, alpha);
+        floats[i++] = scaleX;
+        floats[i++] = scaleY;
+        floats[i++] = -1 - x * scaleX;
+        floats[i++] = -up - y * scaleY;
+        floats[i++] = world.a;
+        floats[i++] = world.b;
+        floats[i++] = world.c;
+        floats[i++] = world.d;
+        floats[i++] = world.tx;
+        floats[i++] = world.ty;
+    }
+
     /** Some of the triangles of a geometry. */
     geometry(
         geometry: StageGeometry,
@@ -302,12 +285,11 @@ export class DisplayList {
     }
 
     private pushPieces(pieces: number[][], inverse: boolean): void {
-        this.masks++;
         let size = 3;
         for (const piece of pieces) size += 1 + piece.length;
         let i = this.reserve(size);
         const { words, floats } = this;
-        words[i++] = CLIP_PUSH;
+        words[i++] = MASK_PUSH;
         words[i++] = inverse ? 1 : 0;
         words[i++] = pieces.length;
         for (const piece of pieces) {
@@ -317,8 +299,7 @@ export class DisplayList {
     }
 
     popMask(): void {
-        this.masks--;
-        this.words[this.reserve(1)] = CLIP_POP;
+        this.words[this.reserve(1)] = MASK_POP;
     }
 }
 

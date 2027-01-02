@@ -5,7 +5,10 @@ import type { PointData } from '../maths/Point.js';
 import type { DisplayList } from '../renderer/DisplayList.js';
 import { multiplyColors } from '../Color.js';
 import { type BlendMode, type ContainerOptions, type DestroyOptions, applyOptions } from '../scene/Container.js';
+import { SPECIAL_DRAWING } from '../scene/Container.js';
 import { ViewContainer } from '../scene/ViewContainer.js';
+import { showGeometry, showNothing } from '../scene/nodes.js';
+import type { Renderer } from '../renderer/Renderer.js';
 import type { Texture } from '../textures/Texture.js';
 import type { ConvertedFillStyle, ConvertedStrokeStyle, FillInput, StrokeInput } from './FillStyle.js';
 import { GraphicsContext } from './GraphicsContext.js';
@@ -28,6 +31,8 @@ export class Graphics extends ViewContainer {
         const { context, ...rest } = options instanceof GraphicsContext ? { context: options } : options;
         if (!context) this.owned = new GraphicsContext();
         this._context = context ?? this.owned!;
+        this._context.on('update', this.onContextChange, this);
+        this.onContextChange();
         applyOptions(this, rest as ContainerOptions);
     }
 
@@ -36,9 +41,27 @@ export class Graphics extends ViewContainer {
     }
     set context(value: GraphicsContext) {
         if (value === this._context) return;
+        this._context.off('update', this.onContextChange, this);
         this.owned?.destroy();
         this.owned = null;
         this._context = value;
+        value.on('update', this.onContextChange, this);
+        this.onContextChange();
+    }
+
+    private onContextChange(): void {
+        this._stale();
+        // How wide these are depends on where they are drawn.
+        this._setSpecial(SPECIAL_DRAWING, this._context._hasPixelLines);
+    }
+
+    /** Its triangles are kept by the engine and shared by all that show this context. */
+    override _describe(renderer: Renderer): void {
+        const { a, b, c, d } = this.worldTransform;
+        const scale = Math.sqrt(Math.abs(a * d - b * c)) * renderer.resolution;
+        const geometry = this._context._build(1 / (scale || 1));
+        if (geometry.parts.length) showGeometry(this._id, renderer._geometryId(geometry));
+        else showNothing(this._id);
     }
 
     get bounds(): Bounds {
@@ -55,8 +78,8 @@ export class Graphics extends ViewContainer {
 
     protected override drawSelf(list: DisplayList, world: Matrix, tint: number, alpha: number, blend: BlendMode): void {
         const scale = Math.sqrt(Math.abs(world.a * world.d - world.b * world.c));
-        const { geometry, batches } = this._context._build(1 / (scale || 1));
-        for (const { firstIndex, indexCount, source, color, alpha: own } of batches) {
+        const geometry = this._context._build(1 / (scale || 1));
+        for (const { firstIndex, indexCount, source, color, alpha: own } of geometry.parts) {
             list.geometry(geometry, firstIndex, indexCount, source, world, multiplyColors(color, tint), own * alpha, blend);
         }
     }
@@ -64,6 +87,7 @@ export class Graphics extends ViewContainer {
     override destroy(options: DestroyOptions = false): void {
         if (this.destroyed) return;
         const withContext = typeof options === 'boolean' ? options : options?.context;
+        this._context.off('update', this.onContextChange, this);
         if (this.owned) this.owned.destroy();
         else if (withContext) this._context.destroy();
         super.destroy(options);

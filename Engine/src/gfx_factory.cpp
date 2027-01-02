@@ -530,18 +530,18 @@ void GfxFactory::UseCanvasDepth(TextureHandle id) {
         glBindRenderbuffer(GL_RENDERBUFFER, framebuffer.depth);
         if (framebuffer.samples > 1) {
             glRenderbufferStorageMultisample(
-                GL_RENDERBUFFER, framebuffer.samples, GL_DEPTH_COMPONENT24, framebuffer.width, framebuffer.height
+                GL_RENDERBUFFER, framebuffer.samples, GL_DEPTH24_STENCIL8, framebuffer.width, framebuffer.height
             );
         } else {
-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, framebuffer.width, framebuffer.height);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, framebuffer.width, framebuffer.height);
         }
         glBindRenderbuffer(GL_RENDERBUFFER, 0);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, framebuffer.depth);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, framebuffer.depth);
     }
     if (!framebuffer.isDepthStale) return;
     framebuffer.isDepthStale = false;
     glDepthMask(GL_TRUE);
-    glClear(GL_DEPTH_BUFFER_BIT);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 }
 
 void GfxFactory::ForgetCanvasDepth(TextureHandle id) {
@@ -563,7 +563,7 @@ GfxFactory::CanvasAttachments GfxFactory::GetCanvasAttachments(TextureHandle id,
     if (withDepth && !entry.depth) {
         WGPUTextureDescriptor td{};
         td.size = { wgpuTextureGetWidth(entry.tex), wgpuTextureGetHeight(entry.tex), 1 };
-        td.format = WGPUTextureFormat_Depth32Float;
+        td.format = WGPUTextureFormat_Depth24PlusStencil8;
         td.usage = WGPUTextureUsage_RenderAttachment;
         td.dimension = WGPUTextureDimension_2D;
         td.mipLevelCount = 1;

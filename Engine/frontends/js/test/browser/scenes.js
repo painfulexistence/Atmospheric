@@ -232,6 +232,82 @@ export const scenes = {
         stage.addChild(at(new Sprite({ texture: trimmed, width: 128, height: 96 }), 320, 160));
     },
 
+    // What was drawn once already, and then changed in every way there is.
+    changing(stage, PIXI, app) {
+        const { Sprite, Texture, Container, Graphics, Text, TilingSprite, NineSliceSprite, AlphaFilter, GraphicsContext } = PIXI;
+        const [a, b] = [Texture.from(picture(24)), Texture.from(picture(40))];
+        const grid = at(new Container(), 20, 20);
+        const sprites = Array.from({ length: 24 }, (_, i) => at(new Sprite(a), (i % 8) * 30, Math.floor(i / 8) * 30));
+        grid.addChild(...sprites);
+        const shared = new GraphicsContext().rect(0, 0, 20, 20).fill(0xff0000);
+        const shapes = [0, 1, 2].map((i) => at(new Graphics(shared), 280 + i * 30, 20));
+        const drawn = at(new Graphics().rect(0, 0, 60, 10).fill(0x00ff00), 280, 60);
+        const label = at(new Text({ text: 'before', style: { fontSize: 24, fill: 0xffffff } }), 280, 90);
+        const tiles = at(new TilingSprite({ texture: a, width: 80, height: 50 }), 20, 130);
+        const frame = at(new NineSliceSprite({ texture: b, leftWidth: 8, rightWidth: 8, topHeight: 8, bottomHeight: 8 }), 120, 130);
+        const layers = at(new Container({ sortableChildren: true }), 280, 130);
+        const stack = [0, 1, 2].map((i) => at(new Graphics().rect(0, 0, 40, 40).fill([0xff8800, 0x0088ff, 0x88ff00][i]), i * 15, i * 15));
+        layers.addChild(...stack);
+        const hidden = at(new Container({ visible: false }), 20, 200);
+        hidden.addChild(new Sprite(b));
+        const masked = at(new Container(), 120, 200);
+        masked.addChild(new Sprite(b), at(new Sprite(b), 30, 10));
+        const mask = at(new Graphics().circle(30, 25, 22).fill(0xffffff), 120, 200);
+        const filtered = at(new Sprite(b), 200, 200);
+        stage.addChild(grid, ...shapes, drawn, label, tiles, frame, layers, hidden, masked, mask, filtered);
+        masked.mask = mask;
+        app.render();
+
+        grid.rotation = 0.05;
+        grid.scale.set(1.1, 0.9);
+        sprites[0].x += 5;
+        sprites[1].tint = 0xff8080;
+        sprites[2].alpha = 0.4;
+        sprites[3].texture = b;
+        sprites[4].visible = false;
+        sprites[5].anchor.set(0.5);
+        sprites[6].skew.set(0.3, 0);
+        sprites[7].blendMode = 'add';
+        sprites[8].renderable = false;
+        sprites[9].removeFromParent();
+        sprites[10].destroy();
+        grid.addChildAt(sprites[11], 0);
+        sprites[12].addChild(at(new Sprite(b), 5, 5));
+        sprites[13].width = 50;
+        app.render();
+        // The rows of the ones that went are taken again.
+        for (let i = 0; i < 4; i++) grid.addChild(at(new Sprite({ texture: a, scale: 0.5 }), i * 20, 100));
+        sprites[3].texture = a;
+        sprites[4].visible = true;
+        grid.swapChildren(sprites[14], sprites[15]);
+        shared.circle(10, 10, 8).fill(0x0000ff);
+        drawn.clear().poly([0, 0, 60, 0, 30, 25]).fill({ texture: b });
+        label.text = 'after it';
+        label.style.fill = 0xffcc00;
+        tiles.tilePosition.x = 7;
+        tiles.width = 90;
+        frame.width = 90;
+        frame.topHeight = 14;
+        stack[0].zIndex = 2;
+        hidden.visible = true;
+        app.render();
+        masked.mask = null;
+        mask.x += 20;
+        mask.tint = 0x8800ff;
+        filtered.filters = [new AlphaFilter({ alpha: 0.5 })];
+        stage.addChildAt(filtered, 2);
+        const late = at(new Container(), 20, 260);
+        late.addChild(at(new Graphics(shared), 0, 0), at(new Text({ text: 'new', style: { fontSize: 18, fill: 0xffffff } }), 30, 0));
+        stage.addChild(late);
+        app.render();
+        filtered.filters = [];
+        filtered.x += 10;
+        stack[2].destroy();
+        late.children[0].x = 80;
+        stage.tint = 0xffeeee;
+        stage.x = 3;
+    },
+
     tiles(stage, { TilingSprite, NineSliceSprite, Texture }) {
         const texture = Texture.from(picture(32));
         stage.addChild(at(new TilingSprite({ texture, width: 150, height: 110 }), 10, 10));
@@ -360,6 +436,42 @@ export const scenes = {
         const outer = at(new Graphics().rect(0, 0, 70, 200).fill(0), 310, 150);
         stage.addChild(outer);
         both.mask = outer;
+    },
+
+    // Masks inside masks, and all that can be drawn under them.
+    masksWithin(stage, PIXI, app) {
+        const { Graphics, Sprite, Texture, Container, RenderTexture, BlurFilter } = PIXI;
+        const texture = Texture.from(picture(100));
+        const show = (x, y, ...children) => {
+            const group = at(new Container(), x, y);
+            group.addChild(at(new Graphics().rect(0, 0, 110, 130).fill(0x35506b), 0, 0), ...children);
+            return group;
+        };
+        const masked = (group, shape, inverse = false) => {
+            const holder = new Container();
+            holder.addChild(group, shape);
+            group.setMask({ mask: shape, inverse });
+            return holder;
+        };
+        const star = () => new Graphics().star(55, 60, 5, 55, 25).fill(0xffffff);
+        // Pieces that lie over each other count once.
+        const pair = () => new Graphics().circle(35, 50, 32).fill(0xffffff).circle(70, 70, 32).fill(0xffffff);
+        const box = () => new Graphics().rect(20, 20, 70, 80).fill(0xffffff);
+
+        const inner = masked(show(0, 0, new Sprite(texture)), pair());
+        stage.addChild(at(masked(inner, star()), 10, 10));
+        // Turned-round masks within others are in features.test.ts: PixiJS forgets the outer one.
+        const hole = masked(show(0, 0, new Sprite(texture)), pair(), true);
+        stage.addChild(at(hole, 130, 10));
+
+        const soft = new Sprite(texture);
+        soft.filters = [new BlurFilter({ strength: 4 })];
+        stage.addChild(at(masked(show(0, 0, soft), star()), 10, 170));
+        const into = RenderTexture.create({ width: 110, height: 130 });
+        app.renderer.render({ container: masked(show(0, 0, new Sprite(texture)), pair(), true), target: into });
+        stage.addChild(at(masked(new Sprite(into), box()), 130, 170));
+        const later = at(new Graphics().circle(40, 40, 40).fill(0xffcc00), 260, 180);
+        stage.addChild(at(masked(show(0, 0, later), pair()), 370, 10), at(new Graphics().rect(0, 0, 90, 90).fill(0x66ddaa), 260, 190));
     },
 
     blending(stage, { Graphics }) {
@@ -801,6 +913,10 @@ struct VSOutput { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<
         const sticker = shape(60, 280, { ...tested, polygonOffset: -40 });
         sticker.scale.set(1.4, 0.4);
         sticker.skew.set(0.4, 0);
+        // One of them under a mask, and the other not.
+        const cut = shape(200, 275, tested);
+        shape(225, 285, tested).rotation = 0.5;
+        cut.mask = stage.addChild(at(new PIXI.Graphics().circle(0, 0, 30).fill(0xffffff), 205, 275));
         stage.addChild(group);
     },
 

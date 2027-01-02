@@ -7,6 +7,7 @@
 #include <array>
 #include <cstring>
 #include <fmt/format.h>
+#include <utility>
 
 static uint32_t ComponentsOf(CanvasValueType type) {
     static constexpr std::array<uint32_t, 15> counts = { 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 4, 9, 16 };
@@ -32,6 +33,9 @@ void CanvasShaders::Shutdown() {
     _vertexArray = 0;
     _fallbackTexture = 0;// goes with the other textures
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+    for (const auto& [key, known] : _groups)
+        Release(known);
+    _groups.clear();
     for (auto& [sampling, sampler] : _gpuSamplers)
         wgpuSamplerRelease(sampler);
     _gpuSamplers.clear();
@@ -39,6 +43,7 @@ void CanvasShaders::Shutdown() {
 }
 
 void CanvasShaders::DestroyShader(uint32_t id) {
+    Leave();
     auto it = _shaders.find(id);
     if (it == _shaders.end()) return;
     Release(it->second);
@@ -283,6 +288,7 @@ namespace {
 }// namespace
 
 uint32_t CanvasShaders::CreateShader(const CanvasShaderProps& props) {
+    Leave();
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         WGPUDevice device = GfxFactory::GetWebGPUDevice();
@@ -452,6 +458,7 @@ uint32_t CanvasShaders::CreateBuffer(bool forIndices) {
 }
 
 void CanvasShaders::UpdateBuffer(uint32_t id, const void* data, size_t bytes) {
+    Leave();
     auto it = _buffers.find(id);
     if (it == _buffers.end()) return;
     VertexBuffer& buffer = it->second;
@@ -491,7 +498,25 @@ void CanvasShaders::UpdateBuffer(uint32_t id, const void* data, size_t bytes) {
     buffer.bytes = bytes;
 }
 
+void CanvasShaders::UpdateBufferPart(uint32_t id, size_t offset, const void* data, size_t bytes) {
+    Leave();
+    auto it = _buffers.find(id);
+    if (it == _buffers.end() || bytes == 0 || offset + bytes > it->second.bytes) return;
+    const VertexBuffer& buffer = it->second;
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
+        wgpuQueueWriteBuffer(GfxFactory::GetWebGPUQueue(), buffer.buffer, offset, data, bytes);
+        return;
+    }
+#endif
+    glBindVertexArray(0);
+    glBindBuffer(buffer.target, buffer.native);
+    glBufferSubData(buffer.target, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(bytes), data);
+    glBindBuffer(buffer.target, 0);
+}
+
 void CanvasShaders::DestroyBuffer(uint32_t id) {
+    Leave();
     auto it = _buffers.find(id);
     if (it == _buffers.end()) return;
     if (it->second.native) glDeleteBuffers(1, &it->second.native);
@@ -521,20 +546,28 @@ uint32_t CanvasShaders::GetSampler(uint32_t sampling) {
 void CanvasShaders::Draw(const CanvasShaderDraw& draw) {
     auto it = _shaders.find(draw.shader);
     if (it == _shaders.end() || draw.count == 0 || draw.instances == 0) return;
-    const Shader& shader = it->second;
+    Shader& shader = it->second;
     if (!CheckValues(shader, draw)) {
         ConsoleSubsystem::Get()->Warn("Canvas shader: the values do not fit the shader; not drawn");
         return;
     }
 
-    glUseProgram(shader.program);
+    if (_kept.shader != draw.shader) glUseProgram(shader.program);
+    _kept.shader = draw.shader;
+    shader.given.resize(shader.slots.size());
     const uint32_t* words = draw.values.data();
+    // The first time, this makes one, and so changes what is bound.
+    const uint32_t fallback = GetFallbackTexture();
     GLuint unit = 0;
     for (size_t i = 0; i < shader.slots.size(); ++i) {
         const CanvasShaderSlot& slot = shader.slots[i];
         if (slot.kind == CanvasShaderSlot::Kind::Value) {
-            SetValue(shader.locations[i], slot, words);
-            words += static_cast<size_t>(ComponentsOf(slot.type)) * slot.count;
+            const uint32_t* end = words + static_cast<size_t>(ComponentsOf(slot.type)) * slot.count;
+            if (!std::equal(words, end, shader.given[i].begin(), shader.given[i].end())) {
+                SetValue(shader.locations[i], slot, words);
+                shader.given[i].assign(words, end);
+            }
+            words = end;
             continue;
         }
         if (slot.kind == CanvasShaderSlot::Kind::Block) {
@@ -554,17 +587,32 @@ void CanvasShaders::Draw(const CanvasShaderDraw& draw) {
             words += (static_cast<size_t>(bytes) + 3) / 4;
             continue;
         }
-        const uint32_t texture = *words++;
-        glActiveTexture(GL_TEXTURE0 + unit);
-        glBindTexture(GL_TEXTURE_2D, texture ? texture : GetFallbackTexture());
-        glBindSampler(unit, GetSampler(*words++));
-        glUniform1i(shader.locations[i], static_cast<GLint>(unit));
+        if (_kept.units.size() <= unit) _kept.units.resize(unit + 1);
+        Kept::Unit& kept = _kept.units[unit];
+        const uint32_t texture = *words ? *words : fallback;
+        const uint32_t sampler = GetSampler(words[1]);
+        words += 2;
+        if (kept.texture != texture) {
+            glActiveTexture(GL_TEXTURE0 + unit);
+            glBindTexture(GL_TEXTURE_2D, texture);
+        }
+        if (kept.sampler != sampler) glBindSampler(unit, sampler);
+        kept = { texture, sampler };
+        if (shader.given[i].empty()) glUniform1i(shader.locations[i], static_cast<GLint>(unit));
+        shader.given[i].assign(1, unit);
         ++unit;
     }
 
     if (!_vertexArray) glGenVertexArrays(1, &_vertexArray);
-    glBindVertexArray(_vertexArray);
+    const bool isSameInput = draw.attributes == _kept.attributes && draw.indexBuffer == _kept.indexBuffer;
+    if (!isSameInput) {
+        glBindVertexArray(_vertexArray);
+        // An input left over from before would be read along.
+        for (const CanvasAttribute& attribute : _kept.attributes)
+            glDisableVertexAttribArray(attribute.location);
+    }
     for (const CanvasAttribute& attribute : draw.attributes) {
+        if (isSameInput) break;
         auto buffer = _buffers.find(attribute.buffer);
         if (buffer == _buffers.end()) continue;
         const GlAttributeFormat format = GlFormatOf(attribute.format);
@@ -591,7 +639,7 @@ void CanvasShaders::Draw(const CanvasShaderDraw& draw) {
     const auto instances = static_cast<GLsizei>(draw.instances);
     auto indices = _buffers.find(draw.indexBuffer);
     if (indices != _buffers.end()) {
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices->second.native);
+        if (!isSameInput) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices->second.native);
         const size_t offset = static_cast<size_t>(draw.first) * (draw.wideIndices ? 4 : 2);
         glDrawElementsInstanced(
             mode,
@@ -604,13 +652,20 @@ void CanvasShaders::Draw(const CanvasShaderDraw& draw) {
         glDrawArraysInstanced(mode, static_cast<GLint>(draw.first), count, instances);
     }
 
-    // Nothing of this may reach the next draw: samplers override the textures' own
-    // settings, and a leftover input would be read along.
-    for (const CanvasAttribute& attribute : draw.attributes)
+    _kept.attributes = draw.attributes;
+    _kept.indexBuffer = draw.indexBuffer;
+}
+
+bool CanvasShaders::Leave() {
+    if (!_kept.shader) return false;
+    for (const CanvasAttribute& attribute : _kept.attributes)
         glDisableVertexAttribArray(attribute.location);
     glBindVertexArray(0);
-    for (GLuint i = 0; i < unit; ++i)
-        glBindSampler(i, 0);
+    // Samplers override the textures' own settings.
+    for (GLuint i = 0; i < _kept.units.size(); ++i)
+        if (_kept.units[i].sampler) glBindSampler(i, 0);
+    _kept = {};
+    return true;
 }
 
 // ===== WebGPU =====
@@ -644,7 +699,7 @@ static WGPUPrimitiveTopology GpuTopologyOf(PrimitiveTopology topology) {
     }
 }
 
-uint32_t CanvasShaders::StageBlocks(const CanvasShaderDraw& draw, std::vector<uint8_t>& staging) const {
+uint32_t CanvasShaders::StageBlocks(const CanvasShaderDraw& draw, std::vector<uint8_t>& staging) {
     const auto first = static_cast<uint32_t>(staging.size());
     auto it = _shaders.find(draw.shader);
     if (it == _shaders.end() || !CheckValues(it->second, draw)) return first;
@@ -660,6 +715,15 @@ uint32_t CanvasShaders::StageBlocks(const CanvasShaderDraw& draw, std::vector<ui
         std::memcpy(staging.data() + at, words, bytes);
         words += (static_cast<size_t>(bytes) + 3) / 4;
     }
+    // Draws in a row often have the same.
+    const auto size = static_cast<uint32_t>(staging.size()) - first;
+    if (size && size == _lastBlocksSize && _lastBlocks + size == first
+        && std::memcmp(staging.data() + _lastBlocks, staging.data() + first, size) == 0) {
+        staging.resize(first);
+        return _lastBlocks;
+    }
+    _lastBlocks = first;
+    _lastBlocksSize = size;
     return first;
 }
 
@@ -693,7 +757,7 @@ WGPURenderPipeline CanvasShaders::GetPipeline(
         "{} {} {} {} {} {} {} {} {}",
         static_cast<int>(format.color),
         format.samples,
-        format.hasDepth,
+        static_cast<int>(format.depth),
         static_cast<int>(format.depthCompare),
         static_cast<int>(draw.topology),
         draw.wideIndices,
@@ -729,7 +793,7 @@ WGPURenderPipeline CanvasShaders::GetPipeline(
     fragment.targetCount = 1;
     fragment.targets = &color;
     WGPUDepthStencilState depth{};
-    depth.format = WGPUTextureFormat_Depth32Float;
+    depth.format = format.depth;
     const bool testsDepth = draw.flags & DRAW_TEST_DEPTH;
     depth.depthWriteEnabled =
         testsDepth && draw.flags & DRAW_WRITE_DEPTH ? WGPUOptionalBool_True : WGPUOptionalBool_False;
@@ -740,8 +804,9 @@ WGPURenderPipeline CanvasShaders::GetPipeline(
         depth.depthBias = draw.depthBias;
         depth.depthBiasSlopeScale = 1.0f;
     }
-    depth.stencilFront.compare = WGPUCompareFunction_Always;
-    depth.stencilBack.compare = WGPUCompareFunction_Always;
+    // Under masks: see CanvasMaskStep::Draw.
+    depth.stencilFront.compare = format.HasStencil() ? WGPUCompareFunction_Equal : WGPUCompareFunction_Always;
+    depth.stencilBack = depth.stencilFront;
     depth.stencilReadMask = 0xFFFFFFFFu;
     depth.stencilWriteMask = 0xFFFFFFFFu;
 
@@ -752,7 +817,7 @@ WGPURenderPipeline CanvasShaders::GetPipeline(
     desc.vertex.bufferCount = buffers.size();
     desc.vertex.buffers = buffers.data();
     desc.fragment = &fragment;
-    desc.depthStencil = format.hasDepth ? &depth : nullptr;
+    desc.depthStencil = format.depth ? &depth : nullptr;
     desc.primitive.topology = GpuTopologyOf(draw.topology);
     if (draw.indexBuffer
         && (draw.topology == PrimitiveTopology::TriangleStrip || draw.topology == PrimitiveTopology::LineStrip)) {
@@ -784,6 +849,12 @@ WGPUSampler CanvasShaders::GetGpuSampler(uint32_t sampling) {
     return sampler;
 }
 
+// Whether both take the same pipeline and buffers.
+static bool IsSameSetup(const CanvasShaderDraw& a, const CanvasShaderDraw& b) {
+    return a.shader == b.shader && a.flags == b.flags && a.depthBias == b.depthBias && a.topology == b.topology
+           && a.indexBuffer == b.indexBuffer && a.wideIndices == b.wideIndices && a.attributes == b.attributes;
+}
+
 void CanvasShaders::Record(
     WGPURenderPassEncoder pass,
     const PassFormat& format,
@@ -799,70 +870,141 @@ void CanvasShaders::Record(
         ConsoleSubsystem::Get()->Warn("Canvas shader: the values do not fit the shader; not drawn");
         return;
     }
-    const std::vector<Stream> streams = StreamsOf(draw);
-    for (const Stream& stream : streams) {
-        auto buffer = _buffers.find(stream.buffer);
-        if (buffer == _buffers.end() || !buffer->second.buffer) return;
-    }
+    std::vector<Stream> streams;
     auto indices = _buffers.find(draw.indexBuffer);
-    if (draw.indexBuffer && (indices == _buffers.end() || !indices->second.buffer)) return;
+    const bool isSameSetup = _recorded && IsSameSetup(_recorded->draw, draw) && _recorded->format == format
+                             && _recorded->blendMode == blendMode;
+    if (!isSameSetup) {
+        streams = StreamsOf(draw);
+        for (const Stream& stream : streams) {
+            auto buffer = _buffers.find(stream.buffer);
+            if (buffer == _buffers.end() || !buffer->second.buffer) return;
+        }
+        if (draw.indexBuffer && (indices == _buffers.end() || !indices->second.buffer)) return;
+    }
 
-    WGPUDevice device = GfxFactory::GetWebGPUDevice();
-    std::vector<GpuBindGroupBuilder> groups;
+    // What goes into each group: first its layout, then binding, resource, offset and size.
+    std::vector<std::vector<uint64_t>> keys;
     for (WGPUBindGroupLayout layout : shader.groups)
-        groups.emplace_back(device, layout);
+        keys.push_back({ reinterpret_cast<uintptr_t>(layout) });
     const uint32_t* words = draw.values.data();
     uint32_t block = firstBlock;
     for (const CanvasShaderSlot& slot : shader.slots) {
         const uint32_t word = *words++;
-        GpuBindGroupBuilder& group = groups[slot.group];
+        auto add = [&](const void* resource, uint64_t offset = 0, uint64_t size = 0) {
+            const uint64_t kind = static_cast<uint64_t>(slot.kind) << 32u;
+            keys[slot.group].insert(
+                keys[slot.group].end(), { kind | slot.binding, reinterpret_cast<uintptr_t>(resource), offset, size }
+            );
+        };
         switch (slot.kind) {
         case CanvasShaderSlot::Kind::Texture: {
             WGPUTexture texture = word ? GfxFactory::GetWGPUTexture(word) : nullptr;
-            group.texture(slot.binding, texture ? texture : GfxFactory::GetWGPUTexture(GetFallbackTexture()));
+            add(texture ? texture : GfxFactory::GetWGPUTexture(GetFallbackTexture()));
             break;
         }
         case CanvasShaderSlot::Kind::Sampler:
-            group.sampler(slot.binding, GetGpuSampler(word));
+            add(GetGpuSampler(word));
             break;
         case CanvasShaderSlot::Kind::Storage: {
             auto buffer = _buffers.find(word);
             const uint32_t offset = *words++;
             const uint32_t bytes = *words++;
             if (buffer == _buffers.end() || !buffer->second.buffer) return;
-            group.buffer(slot.binding, buffer->second.buffer, bytes, offset);
+            add(buffer->second.buffer, offset, bytes);
             break;
         }
         default:
-            group.buffer(slot.binding, uniforms, std::max<uint32_t>((word + 15) / 16 * 16, 16), block);
+            add(uniforms, block, std::max<uint32_t>((word + 15) / 16 * 16, 16));
             block += std::max((word + BLOCK_ALIGNMENT - 1) / BLOCK_ALIGNMENT, 1u) * BLOCK_ALIGNMENT;
             words += (static_cast<size_t>(word) + 3) / 4;
             break;
         }
     }
 
-    wgpuRenderPassEncoderSetPipeline(pass, GetPipeline(shader, format, draw, streams, blendMode));
-    for (uint32_t i = 0; i < groups.size(); ++i) {
-        WGPUBindGroup group = groups[i].build();
-        wgpuRenderPassEncoderSetBindGroup(pass, i, group, 0, nullptr);
-        wgpuBindGroupRelease(group);
+    if (!isSameSetup) {
+        // Their places may mean something else in the layout of another shader.
+        const bool isSameShader = _recorded && _recorded->draw.shader == draw.shader;
+        std::vector<WGPUBindGroup> groups;
+        if (isSameShader) groups.swap(_recorded->groups);
+        _recorded = Recorded{ draw, format, blendMode, std::move(groups) };
+        _recorded->draw.values.clear();
+        wgpuRenderPassEncoderSetPipeline(pass, GetPipeline(shader, format, draw, streams, blendMode));
+        for (uint32_t i = 0; i < streams.size(); ++i) {
+            wgpuRenderPassEncoderSetVertexBuffer(
+                pass, i, _buffers[streams[i].buffer].buffer, streams[i].base, WGPU_WHOLE_SIZE
+            );
+        }
+        if (draw.indexBuffer) {
+            wgpuRenderPassEncoderSetIndexBuffer(
+                pass,
+                indices->second.buffer,
+                draw.wideIndices ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16,
+                0,
+                WGPU_WHOLE_SIZE
+            );
+        }
     }
-    for (uint32_t i = 0; i < streams.size(); ++i) {
-        wgpuRenderPassEncoderSetVertexBuffer(
-            pass, i, _buffers[streams[i].buffer].buffer, streams[i].base, WGPU_WHOLE_SIZE
-        );
+    _recorded->groups.resize(keys.size());
+    for (uint32_t i = 0; i < keys.size(); ++i) {
+        WGPUBindGroup group = GetGroup(keys[i]);
+        if (std::exchange(_recorded->groups[i], group) != group)
+            wgpuRenderPassEncoderSetBindGroup(pass, i, group, 0, nullptr);
     }
     if (draw.indexBuffer) {
-        wgpuRenderPassEncoderSetIndexBuffer(
-            pass,
-            indices->second.buffer,
-            draw.wideIndices ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16,
-            0,
-            WGPU_WHOLE_SIZE
-        );
         wgpuRenderPassEncoderDrawIndexed(pass, draw.count, draw.instances, draw.first, 0, 0);
     } else {
         wgpuRenderPassEncoderDraw(pass, draw.count, draw.instances, draw.first, 0);
     }
+}
+
+WGPUBindGroup CanvasShaders::GetGroup(const std::vector<uint64_t>& key) {
+    KnownGroup& known = _groups[key];
+    known.lastUsed = _pass;
+    if (known.group) return known.group;
+    auto at = [&key](size_t i) { return reinterpret_cast<void*>(static_cast<uintptr_t>(key[i])); };
+    known.layout = static_cast<WGPUBindGroupLayout>(at(0));
+    wgpuBindGroupLayoutAddRef(known.layout);
+    GpuBindGroupBuilder builder(GfxFactory::GetWebGPUDevice(), known.layout);
+    for (size_t i = 1; i < key.size(); i += 4) {
+        const auto binding = static_cast<uint32_t>(key[i]);
+        switch (static_cast<CanvasShaderSlot::Kind>(key[i] >> 32u)) {
+        case CanvasShaderSlot::Kind::Texture:
+            known.textures.push_back(static_cast<WGPUTexture>(at(i + 1)));
+            wgpuTextureAddRef(known.textures.back());
+            builder.texture(binding, known.textures.back());
+            break;
+        case CanvasShaderSlot::Kind::Sampler:
+            builder.sampler(binding, static_cast<WGPUSampler>(at(i + 1)));
+            break;
+        default:
+            known.buffers.push_back(static_cast<WGPUBuffer>(at(i + 1)));
+            wgpuBufferAddRef(known.buffers.back());
+            builder.buffer(binding, known.buffers.back(), key[i + 3], key[i + 2]);
+            break;
+        }
+    }
+    known.group = builder.build();
+    return known.group;
+}
+
+void CanvasShaders::DropOldGroups() {
+    ++_pass;
+    ForgetRecorded();
+    _lastBlocksSize = 0;
+    std::erase_if(_groups, [this](const auto& entry) {
+        const bool isOld = _pass - entry.second.lastUsed > 8;
+        if (isOld) Release(entry.second);
+        return isOld;
+    });
+}
+
+void CanvasShaders::Release(const KnownGroup& known) {
+    wgpuBindGroupRelease(known.group);
+    wgpuBindGroupLayoutRelease(known.layout);
+    for (WGPUTexture texture : known.textures)
+        wgpuTextureRelease(texture);
+    for (WGPUBuffer buffer : known.buffers)
+        wgpuBufferRelease(buffer);
 }
 #endif// AE_USE_WEBGPU && __EMSCRIPTEN__

@@ -49,6 +49,21 @@ struct CanvasCopy {
     glm::ivec2 size = glm::ivec2(0);
 };
 
+// What triangles do with the masks of the target. Each pixel of its stencil buffer
+// counts the masks that let it through.
+enum class CanvasMaskStep : uint8_t {
+    Draw,// where the count is the reference
+    Add,// one more, where it is the reference
+    Remove,// one less, where it is the reference
+    Restore,// back to the reference, where it is higher
+};
+struct CanvasMaskState {
+    CanvasMaskStep step = CanvasMaskStep::Draw;
+    uint32_t reference = 0;
+
+    bool operator==(const CanvasMaskState&) const = default;
+};
+
 struct BatchVertex {
     glm::vec3 position;
     glm::vec4 color;
@@ -67,6 +82,7 @@ struct BatchDrawCommand {
     // path applies blend via glBlendFunc state; on WebGPU the whole state
     // lives in the pipeline object, so it has to travel with the command.
     BlendMode blendMode = BlendMode::Alpha;
+    CanvasMaskState mask;
     // Set on commands that are not triangles: go on with another target, copy what
     // is on this one, or draw with a shader of the game's own.
     std::shared_ptr<const CanvasTarget> target;
@@ -113,6 +129,12 @@ public:
     // included. Works in textures and for what is drawn on the screen itself (the
     // UI layers); anywhere else the copy is transparent.
     void CopyTarget(const CanvasCopy& copy);
+
+    // From here on, only what lies under these triangles is drawn, or only what does
+    // not; within the masks that are there already. Each target has masks of its own.
+    // They work where CopyTarget() does, and cut nothing anywhere else.
+    void PushMask(const std::vector<BatchVertex>& vertices, const std::vector<uint32_t>& indices, bool isInverse);
+    void PopMask();
 
     // Shaders and vertex buffers of the game's own.
     CanvasShaders& GetShaders();
@@ -222,8 +244,18 @@ private:
     // Called by RenderPasses only (friend classes)
     void BeginBatch(const glm::mat4& viewProj, const Output& output, BlendMode blendMode = BlendMode::Alpha);
     void EndBatch();
+    // WebGPU: the same, when what is drawn is taken with DrainToCommands().
+    void BeginCommands(const glm::mat4& viewProj);
     // Finishes what is being drawn on, before something else is.
     void LeaveTarget();
+    // OpenGL: back to the shader of the batches, after DrawShader().
+    void LeaveShaders();
+    void UseBlendMode();// OpenGL
+    void UseMask(CanvasMaskState state);
+    // Draws over the whole target.
+    void DrawCover();
+    // OpenGL: has an empty depth and stencil buffer ready the first time it is called for a target.
+    void PrepareDepth();
     // OpenGL: what the flags of a draw ask for, or afterwards, what it was before.
     void UseDrawState(const CanvasShaderDraw& draw, bool isOn);
 

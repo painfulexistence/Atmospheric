@@ -5,6 +5,8 @@ import { Rectangle } from '../maths/shapes.js';
 import type { DisplayList } from '../renderer/DisplayList.js';
 import { type BlendMode, type ContainerOptions, type DestroyOptions, applyOptions } from '../scene/Container.js';
 import { AnchoredView } from '../scene/ViewContainer.js';
+import { freeFrame, freeSlot, showNothing, showTexture } from '../scene/nodes.js';
+import type { Renderer } from '../renderer/Renderer.js';
 import { Texture } from '../textures/Texture.js';
 import { CanvasSource, type TextureSource } from '../textures/TextureSource.js';
 import { CanvasTextMetrics } from './CanvasTextMetrics.js';
@@ -51,8 +53,13 @@ export class Text extends AnchoredView {
     }
 
     private forget(): void {
-        this.drawn?.texture.destroy(true);
+        this._stale();
+        if (!this.drawn) return;
+        const { texture } = this.drawn;
         this.drawn = null;
+        freeFrame(texture);
+        freeSlot(texture.source);
+        texture.destroy(true);
     }
 
     protected override onViewChange(): void {
@@ -115,20 +122,27 @@ export class Text extends AnchoredView {
             pixels.width / resolution,
             pixels.height / resolution,
         );
-        this.drawn = { texture: new Texture({ source: source as unknown as TextureSource, frame }), resolution };
+        // The padding is not part of the text: the anchor and the position count without it.
+        const { padding } = this._style;
+        const orig = new Rectangle(0, 0, frame.width - padding * 2, frame.height - padding * 2);
+        const trim = new Rectangle(-padding, -padding, frame.width, frame.height);
+        const texture = new Texture({ source: source as unknown as TextureSource, frame, orig, trim });
+        this.drawn = { texture, resolution };
         return this.drawn;
     }
 
     protected override drawSelf(list: DisplayList, world: Matrix, tint: number, alpha: number, blend: BlendMode): void {
         if (!this._text) return;
         const { texture } = this.draw(this._resolution ?? list.renderer.resolution);
-        const { width, height } = texture.frame;
-        const { padding } = this._style;
-        // The padding is not part of the text: the anchor and the position count without it.
-        const x = -this._anchor._x * (width - padding * 2) - padding;
-        const y = -this._anchor._y * (height - padding * 2) - padding;
-        const { source, uvs } = texture;
-        list.quad(source, world, x, y, x + width, y + height, uvs, tint, alpha, blend, this.roundPixels);
+        const { source, uvs, orig, trim } = texture;
+        const x = trim!.x - this._anchor._x * orig.width;
+        const y = trim!.y - this._anchor._y * orig.height;
+        list.quad(source, world, x, y, x + trim!.width, y + trim!.height, uvs, tint, alpha, blend, this.roundPixels);
+    }
+
+    override _describe(renderer: Renderer): void {
+        if (this._text) showTexture(this._id, this.draw(this._resolution ?? renderer.resolution).texture);
+        else showNothing(this._id);
     }
 
     override destroy(options: DestroyOptions = false): void {

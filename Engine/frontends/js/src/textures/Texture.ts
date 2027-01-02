@@ -2,6 +2,7 @@ import { EventEmitter } from 'eventemitter3';
 import { Cache } from '../assets/Cache.js';
 import type { PointData } from '../maths/Point.js';
 import { Rectangle } from '../maths/shapes.js';
+import { writeFrame } from '../scene/nodes.js';
 import { uid } from '../utils.js';
 import { BufferImageSource, type TextureResource, TextureSource, type TextureSourceOptions } from './TextureSource.js';
 
@@ -64,6 +65,10 @@ export class Texture<S extends TextureSource = TextureSource> extends EventEmitt
     uvs: UVs = { x0: 0, y0: 0, x1: 0, y1: 0, x2: 0, y2: 0, x3: 0, y3: 0 };
 
     private _source!: S;
+    /** Goes up with every change. */
+    _version = 0;
+    /** Its row in the frames the engine draws from (scene/nodes.ts). */
+    _frame = 0;
 
     constructor({ source, label, frame, orig, trim, defaultAnchor, defaultBorders, rotate, dynamic }: TextureOptions = {}) {
         super();
@@ -105,6 +110,12 @@ export class Texture<S extends TextureSource = TextureSource> extends EventEmitt
     }
 
     updateUvs(): void {
+        this.placeCorners();
+        this._version++;
+        writeFrame(this);
+    }
+
+    private placeCorners(): void {
         const { uvs, frame } = this;
         const { width, height } = this._source;
         const x = frame.x / width;

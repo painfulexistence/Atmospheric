@@ -18,7 +18,7 @@ import { DisplayList } from '../../src/renderer/DisplayList.js';
 import type { Renderer } from '../../src/renderer/Renderer.js';
 
 // What the engine's StageDrawable reads (see stage_drawable.hpp).
-const NAMES = { 1: 'quad', 2: 'geometry', 3: 'push', 4: 'pop', 5: 'target', 6: 'end', 7: 'shader', 8: 'copy' } as Record<number, string>;
+const NAMES = { 1: 'quad', 2: 'geometry', 3: 'push', 4: 'pop', 5: 'target', 6: 'end', 7: 'shader', 8: 'copy', 9: 'branch' } as Record<number, string>;
 
 interface Operation {
     name: string;
@@ -26,6 +26,7 @@ interface Operation {
     color?: string;
     xy?: number[];
     size?: number[];
+    run?: number;
 }
 
 function read(root: Container): Operation[] {
@@ -36,6 +37,7 @@ function read(root: Container): Operation[] {
         _textureId: (source: TextureSource) => source.uid,
         _targetId: (source: TextureSource) => source.uid,
         _geometryId: () => 7,
+        _scene: { prepare: () => {} },
         _bufferId: () => 8,
         _compiled: () => ({ id: 9, uniforms: [], bindings: [], inputs: { aPosition: { location: 0 } } }),
     } as unknown as Renderer;
@@ -71,6 +73,11 @@ function read(root: Container): Operation[] {
             operation.blend = words[at + 2];
             at += 12 + words[at + 11]! * 6;
             at += 1 + words[at]!;
+        } else if (operation.name === 'branch') {
+            operation.run = words[at + 2];
+            operation.color = words[at + 3]!.toString(16).padStart(8, '0');
+            operation.xy = [...floats.subarray(at + 12, at + 14)];
+            at += 14;
         } else if (operation.name === 'copy') {
             operation.xy = [...words.subarray(at + 2, at + 4)];
             operation.size = [...words.subarray(at + 4, at + 6)];
@@ -86,29 +93,46 @@ function read(root: Container): Operation[] {
 const texture = new Texture({ source: new TextureSource({ width: 10, height: 10 }) });
 
 describe('the display list', () => {
+    it('leaves the children to the engine, with where and how they are shown', () => {
+        const parent = new Container({ tint: 0xff8000, alpha: 0.5, x: 4, y: 5 });
+        for (let i = 0; i < 3000; i++) parent.addChild(new Sprite({ texture, x: i }));
+        expect(read(parent)).toEqual([{ name: 'branch', run: 0, color: '7f0080ff', xy: [4, 5] }]);
+    });
+
+    it('draws what needs more than that in between', () => {
+        const parent = new Container();
+        const inner = new Container();
+        const filtered = new Sprite({ texture, filters: new AlphaFilter() });
+        inner.addChild(new Sprite(texture), filtered);
+        parent.addChild(new Sprite(texture), inner, new Sprite(texture), new Sprite(texture));
+        const runs = (): string[] => read(parent).map(({ name, run }) => (name === 'branch' ? `run ${run}` : name));
+        // The sprite, all of the inner container, and the two sprites that are left.
+        expect(runs()).toEqual(['run 0', 'run 0', 'target', 'quad', 'end', 'shader', 'run 1']);
+        filtered.filters = [];
+        expect(runs()).toEqual(['run 0']);
+        filtered.filters = [new AlphaFilter()];
+        inner.removeChild(filtered);
+        expect(runs()).toEqual(['run 0']);
+    });
+
     it('hands colours on from parent to child', () => {
         const parent = new Container({ tint: 0xff8000, alpha: 0.5 });
-        parent.addChild(new Sprite({ texture, tint: 0x80ff00, alpha: 0.5, x: 3 }));
-        const [quad] = read(parent);
+        parent.addChild(new Mesh({ geometry: new MeshGeometry(), texture, tint: 0x80ff00, alpha: 0.5 }));
         // 0xAABBGGRR: a quarter as opaque, red halved, green halved.
-        expect(quad!.color).toBe('3f008080');
-        expect(quad!.xy).toEqual([3, 0, 13, 0, 13, 10, 3, 10]);
+        expect(read(parent)[0]!.color).toBe('3f008080');
     });
 
     it('lets children take the blend mode of their parent', () => {
         const parent = new Container({ blendMode: 'add' });
-        parent.addChild(new Sprite(texture), new Sprite({ texture, blendMode: 'multiply' }));
+        const mesh = (): Mesh => new Mesh({ geometry: new MeshGeometry(), texture });
+        parent.addChild(mesh(), Object.assign(mesh(), { blendMode: 'multiply' }));
         expect(read(parent).map(({ blend }) => blend)).toEqual([6, 7]);
     });
 
     it('leaves out what cannot be seen', () => {
         const parent = new Container();
-        parent.addChild(
-            new Sprite({ texture, visible: false }),
-            new Sprite({ texture, alpha: 0 }),
-            new Sprite({ texture, renderable: false }),
-            new Sprite({ texture }),
-        );
+        const mesh = (options: object): Mesh => Object.assign(new Mesh({ geometry: new MeshGeometry(), texture }), options);
+        parent.addChild(mesh({ visible: false }), mesh({ alpha: 0 }), mesh({ renderable: false }), mesh({}));
         expect(read(parent)).toHaveLength(1);
     });
 
@@ -118,9 +142,9 @@ describe('the display list', () => {
         const mask = new Graphics().rect(0, 0, 5, 5).fill(0xffffff);
         parent.addChild(sprite, mask);
         sprite.mask = mask;
-        expect(read(parent).map(({ name }) => name)).toEqual(['push', 'quad', 'pop']);
+        expect(read(parent).map(({ name }) => name)).toEqual(['push', 'quad', 'pop', 'branch']);
         sprite.mask = null;
-        expect(read(parent).map(({ name }) => name)).toEqual(['quad', 'geometry']);
+        expect(read(parent).map(({ name }) => name)).toEqual(['branch']);
     });
 
     it('draws what is filtered apart, as large as it has to be', () => {
@@ -152,23 +176,20 @@ describe('the display list', () => {
         expect(inner.map(({ name }) => name)).toEqual(['target', ...each, ...each, 'end', 'shader']);
         expect(inner[4]!.xy).toEqual([20, 30]);
         parent.blendMode = 'unheard-of';
-        expect(read(parent).map(({ name }) => name)).toEqual(['target', 'quad', 'quad', 'end', 'shader']);
+        expect(read(parent).map(({ name }) => name)).toEqual(['target', 'branch', 'end', 'shader']);
     });
 
-    it('draws meshes that meet in depth together, under a mask too', () => {
+    it('draws the shaders of meshes under a mask like anything else', () => {
         const parent = new Container();
         const mask = new Graphics().rect(0, 0, 5, 5).fill(0xffffff);
         const meshes = [0, 1].map(() => new Mesh({ geometry: new MeshGeometry(), texture }));
         parent.addChild(...meshes, mask);
         parent.mask = mask;
         const names = (): string[] => read(parent).map(({ name }) => name);
-        expect(names()).toEqual(['push', 'geometry', 'geometry', 'pop']);
-        const apart = ['target', 'shader', 'end', 'quad'];
+        expect(names()).toEqual(['push', 'geometry', 'geometry', 'branch', 'pop']);
         const shader = Shader.from({ gl: { vertex: 'in vec2 aPosition;', fragment: '' } });
         for (const mesh of meshes) mesh.shader = shader;
-        expect(names()).toEqual(['push', ...apart, ...apart, 'pop']);
-        for (const mesh of meshes) mesh.state.depthTest = true;
-        expect(names()).toEqual(['push', 'target', 'shader', 'shader', 'end', 'quad', 'pop']);
+        expect(names()).toEqual(['push', 'shader', 'shader', 'branch', 'pop']);
     });
 
     it('needs a shader to show part of a texture on a mesh, or to repeat it', () => {
@@ -187,8 +208,7 @@ describe('the display list', () => {
         parent.addChild(sprite, mask);
         sprite.mask = mask;
         expect(read(parent).map(({ name }) => name)).toEqual(
-            // in the texture, through the shader into another, and that one under the mask
-            ['push', 'target', 'quad', 'end', 'target', 'shader', 'end', 'quad', 'pop'],
+            ['push', 'target', 'quad', 'end', 'shader', 'pop', 'branch'],
         );
     });
 
@@ -198,9 +218,9 @@ describe('the display list', () => {
         const mask = new Sprite(new Texture({ source: new TextureSource({ width: 10, height: 10 }) }));
         parent.addChild(sprite, mask);
         sprite.mask = mask;
-        expect(read(parent).map(({ name }) => name)).toEqual(['target', 'quad', 'end', 'shader']);
+        expect(read(parent).map(({ name }) => name)).toEqual(['target', 'quad', 'end', 'shader', 'branch']);
         mask.texture = Texture.WHITE;
-        expect(read(parent).map(({ name }) => name)).toEqual(['push', 'quad', 'pop']);
+        expect(read(parent).map(({ name }) => name)).toEqual(['push', 'quad', 'pop', 'branch']);
     });
 
     it('draws a cached branch once', () => {
@@ -217,9 +237,7 @@ describe('the display list', () => {
 
     it('grows for a large scene', () => {
         const parent = new Container();
-        for (let i = 0; i < 3000; i++) parent.addChild(new Sprite({ texture, x: i }));
-        const quads = read(parent);
-        expect(quads).toHaveLength(3000);
-        expect(quads[2999]!.xy![0]).toBe(2999);
+        for (let i = 0; i < 3000; i++) parent.addChild(new Mesh({ geometry: new MeshGeometry(), texture }));
+        expect(read(parent)).toHaveLength(3000);
     });
 });

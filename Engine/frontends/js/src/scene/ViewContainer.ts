@@ -1,12 +1,39 @@
 import type { Bounds } from '../maths/Bounds.js';
 import type { Matrix } from '../maths/Matrix.js';
-import { ObservablePoint, type PointData } from '../maths/Point.js';
+import type { ObservablePoint, PointData } from '../maths/Point.js';
+import { Recorder } from '../renderer/Recorder.js';
+import type { Renderer } from '../renderer/Renderer.js';
 import { Container } from './Container.js';
+import { ExtraPoint } from './NodePoint.js';
+import { ANCHOR_X, ROUNDS_PIXELS, setBit, setStale } from './nodes.js';
 
 /** A container that draws something itself. */
 export abstract class ViewContainer extends Container {
+    private _roundPixels = false;
+
+    constructor() {
+        super();
+        setStale(this._id);
+    }
+
     /** Draw on whole pixels, for pixel art that must not blur while it moves. */
-    roundPixels = false;
+    get roundPixels(): boolean {
+        return this._roundPixels;
+    }
+    set roundPixels(value: boolean) {
+        this._roundPixels = value;
+        setBit(this._id, ROUNDS_PIXELS, value);
+    }
+
+    /** Has the engine ask again what this shows, when it is next drawn. */
+    _stale(): void {
+        setStale(this._id);
+    }
+
+    /** Puts down in this container's row what it shows: here, whatever `drawSelf` draws. */
+    _describe(renderer: Renderer): void {
+        Recorder.record(renderer, this._id, this, (list, world) => this.drawSelf(list, world, 0xffffff, 1, 'normal'));
+    }
 
     /** The box around what this draws, in its own space. */
     abstract get bounds(): Bounds;
@@ -29,7 +56,7 @@ export abstract class ViewContainer extends Container {
 
 /** A view with an anchor: the point of it that sits at its position, 0 to 1. */
 export abstract class AnchoredView extends ViewContainer {
-    protected readonly _anchor = new ObservablePoint(() => this.onViewChange());
+    protected readonly _anchor: ObservablePoint = new ExtraPoint(this, ANCHOR_X, () => this.onViewChange());
 
     protected onViewChange(): void {}
 

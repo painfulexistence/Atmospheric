@@ -47,12 +47,12 @@ export class Application {
     stage: Container = new Container();
     renderer!: Renderer;
     ticker!: Ticker;
-    world!: World;
     audio!: Audio;
     input!: Input;
     resizeTo: Window | HTMLElement | null = null;
 
     private engine!: EngineModule;
+    private _world!: World;
     private resizeFrame: number | null = null;
 
     async init(options: ApplicationOptions = {}): Promise<void> {
@@ -79,10 +79,10 @@ export class Application {
         if (options.eventMode) this.stage.eventMode = options.eventMode;
         Object.assign(this.renderer.events.features, options.eventFeatures);
 
-        this.world = new World(engine, this.renderer);
+        this._world = new World(engine, this.renderer);
         this.audio = new Audio(engine);
         this.input = new Input(engine);
-        this.renderer._afterStep = () => this.world._dispatchCollisions();
+        this.renderer._afterStep = () => this._world._dispatchCollisions();
 
         if (options.resizeTo) {
             this.resizeTo = options.resizeTo;
@@ -102,6 +102,11 @@ export class Application {
     get view(): HTMLCanvasElement {
         return this.renderer.canvas;
     }
+    /** The 3D world behind the stage. */
+    get world(): World {
+        this.renderer._hasWorld = true;
+        return this._world;
+    }
     get screen(): Rectangle {
         return this.renderer.screen;
     }
@@ -114,8 +119,11 @@ export class Application {
         this.renderer.events.update(ticker.deltaMS);
     }
 
-    render(): void {
+    /** Draws the stage. The ticker, which passes itself along, need not when nothing has changed. */
+    render(ticker?: unknown): void {
+        this.renderer._mayStay = ticker instanceof Ticker;
         this.renderer.render(this.stage);
+        this.renderer._mayStay = false;
     }
 
     start(): void {
@@ -159,7 +167,7 @@ export class Application {
         const { canvas } = this;
         this.stage.destroy(options);
         this.renderer.destroy();
-        this.world._destroy();
+        this._world._destroy();
         this.engine.destroyApplication();
         this.engine.terminateAllThreads?.();
         if (rendererOptions === true || (typeof rendererOptions === 'object' && rendererOptions.removeView)) canvas.remove();

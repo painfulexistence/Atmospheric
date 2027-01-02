@@ -1,3 +1,4 @@
+import { columnsMoved } from '../scene/nodes.js';
 import type { EngineModule } from './module.js';
 
 export interface EngineOptions {
@@ -38,7 +39,16 @@ export async function loadEngine(canvas: HTMLCanvasElement, options: EngineOptio
     const { default: start } = (await import(/* @vite-ignore */ url)) as {
         default: (options: object) => Promise<EngineModule>;
     };
+    let heap: Uint8Array;
     return start({
+        // The engine sets this again whenever its memory becomes another buffer.
+        get HEAPU8(): Uint8Array {
+            return heap;
+        },
+        set HEAPU8(value: Uint8Array) {
+            heap = value;
+            columnsMoved(this as unknown as EngineModule);
+        },
         canvas,
         locateFile: (file: string) => `${folder}${build}/${file}`,
         // A worker may only start from a script of the same origin.

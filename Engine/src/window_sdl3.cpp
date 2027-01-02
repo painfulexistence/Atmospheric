@@ -293,7 +293,10 @@ void Window::BeginImGuiFrame() {
 void Window::EndImGuiFrame() {
     AE_GL_PROBE("EndImGuiFrame entry");
     ImGui::Render();
-    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    // Even with nothing to draw this reads back the state of OpenGL, and in a browser
+    // every such question waits until the GPU is done with the whole frame.
+    ImDrawData* drawData = ImGui::GetDrawData();
+    if (drawData->CmdListsCount > 0) ImGui_ImplOpenGL3_RenderDrawData(drawData);
     AE_GL_PROBE("EndImGuiFrame exit");
 }
 

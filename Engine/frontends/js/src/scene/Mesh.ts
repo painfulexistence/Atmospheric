@@ -10,7 +10,7 @@ import { UniformGroup } from '../renderer/UniformGroup.js';
 import type { Given } from '../renderer/encodeShader.js';
 import { Texture } from '../textures/Texture.js';
 import { meshPrograms } from './meshPrograms.js';
-import { type BlendMode, type ContainerOptions, applyOptions } from './Container.js';
+import { type BlendMode, type ContainerOptions, SPECIAL_DRAWING, applyOptions } from './Container.js';
 import { ViewContainer } from './ViewContainer.js';
 
 export interface MeshGeometryOptions {
@@ -108,6 +108,8 @@ export class Mesh<G extends Geometry = MeshGeometry, S extends Shader = Shader> 
 
     constructor({ geometry, texture = Texture.WHITE, shader = null, state, ...options }: MeshOptions<G, S>) {
         super();
+        // All of it may be changed at any time, down to the corners.
+        this._setSpecial(SPECIAL_DRAWING, true);
         this.geometry = geometry;
         this.texture = texture;
         this.shader = shader;

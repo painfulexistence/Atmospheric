@@ -230,6 +230,8 @@ set(SOURCES
     src/batch_geometry.cpp
     src/batch_renderer_2d.cpp
     src/canvas_shader.cpp
+    src/scene_2d.cpp
+    src/scene_2d_draw.cpp
     src/physics_subsystem_2d.cpp
     src/rigidbody_2d_component.cpp
     src/mesh_builder.cpp

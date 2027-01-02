@@ -97,7 +97,7 @@ void GPUCanvasPass::_init(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat 
     // Made here to have _uniformBGL and _texBGL; the others are made on demand with
     // the same layouts, so that all bind groups fit.
     // Vertex layout: pos(3f) uv(2f) color(4f) flags(2f) = 11 floats = 44 B.
-    _getOrCreatePipeline({ format, sceneSampleCount, true, WGPUCompareFunction_Always }, BlendMode::Alpha);
+    _getOrCreatePipeline({ format, sceneSampleCount, WGPUTextureFormat_Depth32Float }, BlendMode::Alpha);
 
     // ── Uniform bind group (must come after build so _uniformBGL is valid) ──
     // size = one slot's binding size (64B mat4); the slot is picked per draw
@@ -131,9 +131,13 @@ const std::vector<GpuVertexAttr>& GPUCanvasPass::_quadAttrs() {
     return attrs;
 }
 
-WGPURenderPipeline GPUCanvasPass::_getOrCreatePipeline(const CanvasShaders::PassFormat& format, BlendMode blend) {
+WGPURenderPipeline GPUCanvasPass::_getOrCreatePipeline(
+    const CanvasShaders::PassFormat& format, BlendMode blend, CanvasMaskStep maskStep
+) {
+    const bool isDrawing = maskStep == CanvasMaskStep::Draw;
+    if (!isDrawing) blend = BlendMode::None;
     const uint64_t key = static_cast<uint64_t>(format.color) << 32u | static_cast<uint64_t>(format.samples) << 24u
-                         | static_cast<uint64_t>(format.hasDepth) << 16u
+                         | static_cast<uint64_t>(format.depth) << 14u | static_cast<uint64_t>(maskStep) << 12u
                          | static_cast<uint64_t>(format.depthCompare) << 8u | static_cast<uint64_t>(blend);
     auto it = _pipelines.find(key);
     if (it != _pipelines.end()) return it->second;
@@ -149,7 +153,17 @@ WGPURenderPipeline GPUCanvasPass::_getOrCreatePipeline(const CanvasShaders::Pass
         .colorFormat(format.color)
         .blend(MapBlend(blend))
         .multisample(format.samples);
-    if (format.hasDepth) builder.depth(false, format.depthCompare);
+    if (format.depth) builder.depth(false, format.depthCompare);
+    if (format.HasStencil()) {
+        WGPUStencilFaceState stencil{};
+        stencil.compare = maskStep == CanvasMaskStep::Restore ? WGPUCompareFunction_Less : WGPUCompareFunction_Equal;
+        stencil.passOp = isDrawing                            ? WGPUStencilOperation_Keep
+                         : maskStep == CanvasMaskStep::Add    ? WGPUStencilOperation_IncrementClamp
+                         : maskStep == CanvasMaskStep::Remove ? WGPUStencilOperation_DecrementClamp
+                                                              : WGPUStencilOperation_Replace;
+        builder.stencil(format.depth, stencil);
+    }
+    if (!isDrawing) builder.noColor();
     const GpuPipeline built = builder.build();
     if (!_uniformBGL) {
         _uniformBGL = built.bgl(0);
@@ -260,6 +274,7 @@ void GPUCanvasPass::Render(
 
     if (commands.empty()) return;
     _dropReleasedTextures();
+    shaders.DropOldGroups();
 
     // ── Build CPU vertex/index staging and the list of steps ───────────────
     // Triangles split on either axis change (texture, blend) so pipeline /
@@ -273,6 +288,7 @@ void GPUCanvasPass::Render(
         const CanvasCopy* copy = nullptr;
         const CanvasShaderDraw* shader = nullptr;
         uint32_t block = 0;// where its data starts in _blocks
+        CanvasMaskState mask;
     };
     std::vector<Step> steps;
 
@@ -338,14 +354,16 @@ void GPUCanvasPass::Render(
             continue;
         }
         if (cmd.target) drawnOn = cmd.target->textureID;
-        if (cmd.shader && cmd.shader->flags & DRAW_TEST_DEPTH) withDepth.insert(drawnOn);
+        if ((cmd.shader && cmd.shader->flags & DRAW_TEST_DEPTH) || cmd.mask != CanvasMaskState{})
+            withDepth.insert(drawnOn);
         if (cmd.target || cmd.shader) {
             Step& step = steps.emplace_back();
             step.target = cmd.target.get();
             step.shader = cmd.shader.get();
             step.blend = cmd.blendMode;
+            step.mask = cmd.mask;
             step.block = static_cast<uint32_t>(_blocks.size());
-            if (step.shader) shaders.StageBlocks(*step.shader, _blocks);
+            if (step.shader) step.block = shaders.StageBlocks(*step.shader, _blocks);
             if (step.target && step.target->textureID) {
                 const glm::vec2 end = step.target->origin + step.target->extent;
                 const glm::mat4 projection =
@@ -357,8 +375,9 @@ void GPUCanvasPass::Render(
             continue;
         }
         if (steps.empty() || steps.back().target || steps.back().copy || steps.back().shader
-            || cmd.textureID != steps.back().texID || cmd.blendMode != steps.back().blend) {
-            steps.push_back({ .texID = cmd.textureID, .blend = cmd.blendMode, .idxOffset = idxOff });
+            || cmd.textureID != steps.back().texID || cmd.blendMode != steps.back().blend
+            || cmd.mask != steps.back().mask) {
+            steps.push_back({ .texID = cmd.textureID, .blend = cmd.blendMode, .idxOffset = idxOff, .mask = cmd.mask });
         }
 
         // flags: 1=solid color (no texture), 0=textured
@@ -395,13 +414,14 @@ void GPUCanvasPass::Render(
 
     // ── Record ─────────────────────────────────────────────────────────────
     auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
-    CanvasShaders::PassFormat outputFormat{ _sceneFormat, _sceneSampleCount, true, WGPUCompareFunction_Always };
+    constexpr WGPUTextureFormat ownDepth = WGPUTextureFormat_Depth24PlusStencil8;
+    CanvasShaders::PassFormat outputFormat{ _sceneFormat, _sceneSampleCount, WGPUTextureFormat_Depth32Float };
     // World-space canvas: behind what the 3D passes drew in front of it.
     if (depthTest) outputFormat.depthCompare = WGPUCompareFunction_LessEqual;
     if (output.screen) {
         outputFormat = { .color = GfxFactory::GetSwapchainFormat(),
                          .samples = output.screenSamples,
-                         .hasDepth = withDepth.contains(0) };
+                         .depth = withDepth.contains(0) ? ownDepth : WGPUTextureFormat_Undefined };
     }
 
     CanvasShaders::PassFormat format = outputFormat;
@@ -412,6 +432,7 @@ void GPUCanvasPass::Render(
     bool isScreenNew = true;
     bool isReadyForTriangles = false;
     WGPURenderPipeline curPipeline = nullptr;
+    uint32_t maskReference = 0;// a new pass starts with this
 
     auto useTriangles = [&](WGPUBindGroup projection, uint32_t offset) {
         wgpuRenderPassEncoderSetBindGroup(pass, 0, projection, 1, &offset);
@@ -446,6 +467,8 @@ void GPUCanvasPass::Render(
             da.depthLoadOp = clearDepth ? WGPULoadOp_Clear : WGPULoadOp_Load;
             da.depthStoreOp = WGPUStoreOp_Store;
             da.depthClearValue = 1.0f;
+            da.stencilLoadOp = da.depthLoadOp;
+            da.stencilStoreOp = WGPUStoreOp_Store;
             WGPURenderPassDescriptor desc{};
             desc.colorAttachmentCount = 1;
             desc.colorAttachments = &ca;
@@ -467,6 +490,8 @@ void GPUCanvasPass::Render(
         }
         pass = nullptr;
         isReadyForTriangles = false;
+        maskReference = 0;
+        shaders.ForgetRecorded();
     };
     auto openScreen = [&] {
         WGPUTextureDescriptor desc{};
@@ -475,11 +500,11 @@ void GPUCanvasPass::Render(
         desc.mipLevelCount = 1;
         desc.sampleCount = outputFormat.samples;
         desc.usage = WGPUTextureUsage_RenderAttachment;
-        if (outputFormat.hasDepth) {
-            desc.format = WGPUTextureFormat_Depth32Float;
+        if (outputFormat.depth) {
+            desc.format = ownDepth;
             _reserveTexture(_screenDepth, desc);
         }
-        WGPUTexture depth = outputFormat.hasDepth ? _screenDepth : nullptr;
+        WGPUTexture depth = outputFormat.depth ? _screenDepth : nullptr;
         const bool isNew = std::exchange(isScreenNew, false);
         if (outputFormat.samples == 1) {
             begin(output.screen, nullptr, depth, isNew, nullptr);
@@ -547,7 +572,7 @@ void GPUCanvasPass::Render(
         const bool clear = target->clear && !isCleared;
         isCleared = true;
         if (clear) GfxFactory::ForgetCanvasDepth(id);
-        const auto on = GfxFactory::GetCanvasAttachments(id, format.hasDepth);
+        const auto on = GfxFactory::GetCanvasAttachments(id, format.depth != WGPUTextureFormat_Undefined);
         begin(on.texture, on.multisampled, on.depth, on.clearDepth, clear ? &target->clearColor : nullptr);
         const glm::vec2 size(target->size);
         wgpuRenderPassEncoderSetViewport(pass, 0.0f, 0.0f, size.x, size.y, 0.0f, 1.0f);
@@ -563,7 +588,7 @@ void GPUCanvasPass::Render(
             if (!target) continue;
             const uint32_t id = target->textureID;
             format = { .samples = GfxFactory::GetCanvasAttachments(TextureHandle(id), false).samples,
-                       .hasDepth = withDepth.contains(id) };
+                       .depth = withDepth.contains(id) ? ownDepth : WGPUTextureFormat_Undefined };
             isCleared = false;
             openTexture();// even if nothing is drawn: it may have to be cleared
             continue;
@@ -585,6 +610,13 @@ void GPUCanvasPass::Render(
         }
         if (!pass) continue;
 
+        if (format.HasStencil()) {
+            if (step.mask.reference != std::exchange(maskReference, step.mask.reference))
+                wgpuRenderPassEncoderSetStencilReference(pass, maskReference);
+        } else if (step.mask.step != CanvasMaskStep::Draw) {
+            continue;// the 3D scene has no masks
+        }
+
         if (step.shader) {
             shaders.Record(pass, format, *step.shader, step.blend, _blockBufs[slot], step.block);
             isReadyForTriangles = false;
@@ -596,8 +628,9 @@ void GPUCanvasPass::Render(
             useTriangles(projectionBG, projectionOff);
             isReadyForTriangles = true;
             curPipeline = nullptr;
+            shaders.ForgetRecorded();
         }
-        WGPURenderPipeline pipe = _getOrCreatePipeline(format, step.blend);
+        WGPURenderPipeline pipe = _getOrCreatePipeline(format, step.blend, step.mask.step);
         if (pipe != curPipeline) {
             wgpuRenderPassEncoderSetPipeline(pass, pipe);
             curPipeline = pipe;

@@ -96,7 +96,8 @@ export interface EngineModule {
 
     createApplication(options: { width: number; height: number; antialias: boolean }): Promise<void> | void;
     destroyApplication(): void;
-    step(seconds: number): void;
+    /** Without drawing, what is on the canvas stays. */
+    step(seconds: number, isDrawn: boolean): void;
     resize(width: number, height: number): void;
     isWebGPU(): boolean;
     writeFile(path: string, pointer: number, bytes: number): void;
@@ -126,7 +127,12 @@ export interface EngineModule {
     createBuffer(forIndices: boolean): number;
     updateBuffer(id: number, data: number, bytes: number): void;
     destroyBuffer(id: number): void;
-    createGeometry(): number;
+    /** See scene/nodes.ts and renderer/SceneLink.ts. */
+    setSceneColumns(pointers: number[], capacity: number): void;
+    setSceneChildren(lists: number, words: number): void;
+    releaseSceneNode(node: number): void;
+    sceneFrameChanged(frame: number): void;
+    prepareScene(root: number, blend: number): number;
     setGeometry(
         id: number,
         positions: number,
@@ -135,6 +141,7 @@ export interface EngineModule {
         indices: number,
         indexCount: number,
     ): void;
+    setGeometryParts(id: number, parts: number, count: number): void;
     destroyGeometry(id: number): void;
     setClearColor(r: number, g: number, b: number, a: number): void;
 

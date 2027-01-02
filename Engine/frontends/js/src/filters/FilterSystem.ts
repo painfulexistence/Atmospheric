@@ -166,22 +166,10 @@ export class FilterSystem {
     /** Runs the filters over what was drawn since `_push`. */
     _pop(): void {
         const branch = this.branches.at(-1)!;
-        const { list, bounds, resolution } = branch;
+        const { list } = branch;
         list.popTarget();
         if (branch.filters.some(({ blendRequired }) => blendRequired)) branch.back = this.copyBehind(branch);
-        if (list.masks) {
-            // Masks cut triangles before they are drawn, and here a shader makes the
-            // picture: finish it apart, and then draw that under the masks.
-            const { scale } = list.target;
-            const { minX, minY, width, height } = bounds;
-            const blend = branch.filters.at(-1)!.blendMode;
-            list.apart(minX * scale, minY * scale, width * scale, height * scale, resolution / scale, blend, (into) => {
-                branch.output = into;
-                this.run(branch, true);
-            });
-        } else {
-            this.run(branch, false);
-        }
+        this.run(branch, false);
         TexturePool.returnTexture(branch.input);
         TexturePool.returnTexture(branch.back);
         this.branches.pop();

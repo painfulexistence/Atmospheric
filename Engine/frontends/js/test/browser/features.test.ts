@@ -108,6 +108,58 @@ for (const { backend, isolated, build } of setups) {
             await clear();
         });
 
+        it('does not draw again on the ticker when nothing has changed', async () => {
+            const frames = await page.evaluate(async () => {
+                const sprite = new PIXI.Sprite({ texture: PIXI.Texture.WHITE, width: 20, height: 20 });
+                const drawing = new PIXI.Graphics().rect(30, 0, 20, 20).fill(0xffffff);
+                app.stage.addChild(sprite, drawing);
+                const engine = (app.renderer as never as { engine: { step(s: number, drawn: boolean): void } }).engine;
+                const step = engine.step;
+                let drawn = 0;
+                engine.step = (seconds, isDrawn) => {
+                    if (isDrawn) drawn++;
+                    step.call(engine, seconds, isDrawn);
+                };
+                const counted = (change: () => void): number => {
+                    drawn = 0;
+                    change();
+                    app.render(app.ticker);
+                    app.render(app.ticker);
+                    return drawn;
+                };
+                const counts = {
+                    first: counted(() => {}),
+                    nothing: counted(() => {}),
+                    moved: counted(() => (sprite.x = 5)),
+                    back: counted(() => (sprite.x = 5)),
+                    tinted: counted(() => (sprite.tint = 0xff0000)),
+                    hidden: counted(() => (sprite.visible = false)),
+                    drawnOn: counted(() => drawing.rect(60, 0, 5, 5).fill(0xff0000)),
+                    background: counted(() => (app.renderer.background.color = 0x223344)),
+                    resized: counted(() => app.renderer.resize(470, 320)),
+                    removed: counted(() => app.stage.removeChildren()),
+                    asked: counted(() => app.render()),
+                };
+                app.renderer.resize(480, 320);
+                engine.step = step;
+                return counts;
+            });
+            expect(frames).toEqual({
+                first: expect.any(Number),
+                nothing: 0,
+                moved: 1,
+                back: 0,
+                tinted: 1,
+                hidden: 1,
+                drawnOn: 1,
+                background: 1,
+                resized: 1,
+                removed: 1,
+                asked: 1,
+            });
+            await clear();
+        });
+
         it('moves a 3D world with physics behind the stage', async () => {
             const result = await page.evaluate(() => {
                 const { world } = app;
@@ -216,6 +268,29 @@ for (const { backend, isolated, build } of setups) {
             expect(await held()).toBe(false);
             await page.keyboard.up('d');
             expect(await page.evaluate(() => document.querySelector('input')!.value)).toBe('bad');
+        });
+
+        it('counts every mask around a turned-round one', async () => {
+            await page.evaluate(() => {
+                const box = (x: number, size: number) => new PIXI.Graphics().rect(x, x, size, size).fill(0xffffff);
+                const masked = (inside: Atmos.Container, mask: Atmos.Graphics, inverse: boolean) => {
+                    const holder = new PIXI.Container();
+                    holder.addChild(inside, mask);
+                    inside.setMask({ mask, inverse });
+                    return holder;
+                };
+                const red = () => new PIXI.Graphics().rect(0, 0, 100, 100).fill(0xff0000);
+                const within = masked(masked(red(), box(40, 20), true), box(20, 60), false);
+                const outside = masked(masked(red(), box(40, 20), true), box(20, 30), true);
+                outside.x = 100;
+                app.stage.addChild(within, outside, new PIXI.Graphics().rect(0, 110, 10, 10).fill(0xff0000));
+                app.render();
+            });
+            const isRed = async (x: number, y: number) => (await pixel(x, y))[0]! > 200;
+            expect(await Promise.all([10, 30, 50, 70, 90].map((at) => isRed(at, at)))).toEqual([false, true, false, true, false]);
+            expect(await Promise.all([10, 30, 45, 55, 70].map((at) => isRed(100 + at, at)))).toEqual([true, false, false, false, true]);
+            expect(await isRed(5, 115)).toBe(true);
+            await clear();
         });
 
         it('reads pictures back', async () => {

@@ -8,6 +8,7 @@ import { Bounds } from '../maths/Bounds.js';
 import { Matrix } from '../maths/Matrix.js';
 import { Rectangle } from '../maths/shapes.js';
 import type { Container } from '../scene/Container.js';
+import { slotOf } from '../scene/nodes.js';
 import { RenderTexture } from '../textures/RenderTexture.js';
 import { Texture } from '../textures/Texture.js';
 import { type TextureSource, VideoSource } from '../textures/TextureSource.js';
@@ -16,7 +17,8 @@ import type { Buffer } from './Buffer.js';
 import { DisplayList } from './DisplayList.js';
 import { ExtractSystem, type GenerateTextureOptions } from './Extract.js';
 import type { Shader } from './Shader.js';
-import type { StageGeometry } from './StageGeometry.js';
+import { SceneLink } from './SceneLink.js';
+import { type StageGeometry, geometryUsers } from './StageGeometry.js';
 import { type CompiledShader, compileShader } from './encodeShader.js';
 
 export enum RendererType {
@@ -101,8 +103,23 @@ export class Renderer extends EventEmitter<RendererEvents> {
     private _resolution: number;
     private readonly root = new Matrix();
     private readonly list = new DisplayList(this);
+    readonly _scene: SceneLink;
+    /** Set by the ticker: a frame that would look like the last one need not be drawn. */
+    _mayStay = false;
+    /**
+     * Whether to make use of that. Turn it off to read the canvas yourself between frames:
+     * like any WebGL canvas it is only readable right after it was drawn on.
+     */
+    skipsSameFrames = true;
+    /** From then on, the engine has things of its own to show. */
+    _hasWorld = false;
+    /** Something was given to the engine that the list of the frame does not show. */
+    _hasChanged = true;
+    /** The list of the frame that is on the canvas. */
+    private shown = new Uint32Array();
     private readonly textures = new Map<number, UploadedTexture>();
-    private readonly geometries = new Map<number, { id: number; version: number; geometry: StageGeometry }>();
+    /** The version of each geometry that the engine has. */
+    private readonly geometries = new Map<number, number>();
     private readonly buffers = new Map<number, { id: number; version: number }>();
     private readonly shaders = new Map<number, CompiledShader | null>();
     /** Lists being put together. Until they are drawn, nothing they name may go. */
@@ -126,11 +143,14 @@ export class Renderer extends EventEmitter<RendererEvents> {
         this.name = engine.isWebGPU() ? 'webgpu' : 'webgl';
         this.type = engine.isWebGPU() ? RendererType.WEBGPU : RendererType.WEBGL;
         this._resolution = options.resolution;
+        this._scene = new SceneLink(this);
+        geometryUsers.add(this);
         this.autoDensity = options.autoDensity;
         this.antialias = options.antialias;
-        this.background = new BackgroundSystem(options.background, options.backgroundAlpha, (color, alpha) =>
-            engine.setClearColor(color.red * alpha, color.green * alpha, color.blue * alpha, alpha),
-        );
+        this.background = new BackgroundSystem(options.background, options.backgroundAlpha, (color, alpha) => {
+            this._hasChanged = true;
+            engine.setClearColor(color.red * alpha, color.green * alpha, color.blue * alpha, alpha);
+        });
         this.events = new EventSystem(canvas, (client, out) => {
             const box = canvas.getBoundingClientRect();
             out.set(
@@ -162,6 +182,7 @@ export class Renderer extends EventEmitter<RendererEvents> {
 
     resize(width: number, height: number, resolution = this._resolution): void {
         this._resolution = resolution;
+        this._hasChanged = true;
         const pixelWidth = Math.max(1, Math.round(width * resolution));
         const pixelHeight = Math.max(1, Math.round(height * resolution));
         const { style } = this.canvas;
@@ -191,22 +212,38 @@ export class Renderer extends EventEmitter<RendererEvents> {
         }
         this.events.setRoot(container);
         this.emit('prerender');
-        this.collect();
+        container._runCallbacks(this);
         this.write(this.list, () => {
             this.list.begin(this.width, this.height, this._resolution);
             container._render(this.list, this.root, 0xffffff, 1, 'normal', transform);
         });
-        this.engine.commitDisplayList(this.list.length);
+        const stays = this.isSameFrame() && this._mayStay && this.skipsSameFrames && !this._hasWorld;
+        if (!stays) this.engine.commitDisplayList(this.list.length);
 
         const seconds = this._pendingTime;
         this._pendingTime = 0;
-        this.engine.step(seconds);
+        this.engine.step(seconds, !stays);
         this.emptyTrash();
         this._afterStep();
         this.emit('postrender');
     }
 
+    /** Whether the frame is what is on the canvas already; from here on it is. */
+    private isSameFrame(): boolean {
+        const { data } = this.list;
+        // To look through a very long one takes longer than it is worth.
+        const isSame =
+            !this._hasChanged &&
+            data.length === this.shown.length &&
+            data.length < 4096 &&
+            data.every((word, i) => word === this.shown[i]);
+        if (!isSame) this.shown = data.slice(0, 4096);
+        this._hasChanged = false;
+        return isSame;
+    }
+
     private renderInto({ container, clear = true, clearColor, transform }: RenderOptions, target: Texture | TextureSource): void {
+        container._runCallbacks(this);
         const texture = target instanceof Texture ? target : new Texture({ source: target });
         // As given: a colour that is not opaque is not multiplied by its alpha, as in PixiJS.
         const { red, green, blue, alpha } = new Color(clearColor ?? [0, 0, 0, 0]);
@@ -224,6 +261,7 @@ export class Renderer extends EventEmitter<RendererEvents> {
     _drawNow(draw: (list: DisplayList) => void): void {
         // Not the list of the frame: this may be called while that is being put together.
         const list = new DisplayList(this);
+        this._hasChanged = true;
         this.write(list, () => draw(list));
         this.engine.drawDisplayListNow(list.length);
         this.emptyTrash();
@@ -245,6 +283,7 @@ export class Renderer extends EventEmitter<RendererEvents> {
 
     /** Destroys something once no list that may name it is waiting to be drawn. */
     private discard(destroy: () => void): void {
+        this._hasChanged = true;
         this.trash.push(destroy);
     }
     private emptyTrash(): void {
@@ -260,6 +299,7 @@ export class Renderer extends EventEmitter<RendererEvents> {
         if (source instanceof VideoSource && source.isPlaying) source.version++;
         if (known && known.version === source.version) return known.id;
 
+        this._hasChanged = true;
         const { pixelWidth: width, pixelHeight: height } = source;
         const nearest = source.scaleMode === 'nearest';
         const sameShape = known && known.width === width && known.height === height && known.nearest === nearest;
@@ -317,6 +357,7 @@ export class Renderer extends EventEmitter<RendererEvents> {
         }
         if (entry.version !== buffer.version) {
             entry.version = buffer.version;
+            this._hasChanged = true;
             const { id } = entry;
             withBytes(this.engine, buffer.data, (data) => this.engine.updateBuffer(id, data, buffer.data.byteLength));
         }
@@ -339,34 +380,33 @@ export class Renderer extends EventEmitter<RendererEvents> {
         return compiled;
     }
 
+    /** The engine's number for a geometry, with what that holds now. */
     _geometryId(geometry: StageGeometry): number {
-        let entry = this.geometries.get(geometry.uid);
-        if (!entry) {
-            entry = { id: this.engine.createGeometry(), version: -1, geometry };
-            this.geometries.set(geometry.uid, entry);
-        }
-        if (entry.version !== geometry.version) {
-            entry.version = geometry.version;
-            const { id } = entry;
-            const { positions, uvs, indices } = geometry;
-            withBytes(this.engine, positions, (p) =>
-                withBytes(this.engine, uvs, (u) =>
-                    withBytes(this.engine, indices, (i) =>
-                        this.engine.setGeometry(id, p, u, positions.length / 2, i, indices.length),
-                    ),
+        const { uid: id, version, positions, uvs, indices, parts } = geometry;
+        if (this.geometries.get(id) === version) return id;
+        this.geometries.set(id, version);
+        this._hasChanged = true;
+        withBytes(this.engine, positions, (p) =>
+            withBytes(this.engine, uvs, (u) =>
+                withBytes(this.engine, indices, (i) =>
+                    this.engine.setGeometry(id, p, u, positions.length / 2, i, indices.length),
                 ),
-            );
+            ),
+        );
+        if (parts.length) {
+            const words = new Uint32Array(parts.length * 5);
+            const floats = new Float32Array(words.buffer);
+            parts.forEach(({ firstIndex, indexCount, source, color, alpha }, i) => {
+                words.set([firstIndex, indexCount, slotOf(source), color], i * 5);
+                floats[i * 5 + 4] = alpha;
+            });
+            withBytes(this.engine, words, (pointer) => this.engine.setGeometryParts(id, pointer, parts.length));
         }
-        return entry.id;
+        return id;
     }
 
-    /** Lets go of the triangles of drawings that are gone. */
-    private collect(): void {
-        for (const [key, { id, geometry }] of this.geometries) {
-            if (!geometry.destroyed) continue;
-            this.engine.destroyGeometry(id);
-            this.geometries.delete(key);
-        }
+    _dropGeometry(id: number): void {
+        if (this.geometries.delete(id)) this.discard(() => this.engine.destroyGeometry(id));
     }
 
     /** A new texture with a picture of a container. Destroy it, with its source, when done. */
@@ -392,6 +432,8 @@ export class Renderer extends EventEmitter<RendererEvents> {
         this.events.destroy();
         for (const uid of [...this.textures.keys()]) this.dropTexture(uid);
         this.trash.length = 0; // the engine goes as a whole
+        this._scene.destroy();
+        geometryUsers.delete(this);
         this.geometries.clear();
         this.buffers.clear();
         this.shaders.clear();

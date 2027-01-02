@@ -34,19 +34,18 @@ list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 include(Catch)
 catch_discover_tests(net_tests)
 
-# The batcher's CPU half and the masks of the JS frontend are free of the graphics
-# stack too; they need only glm.
+# The CPU halves of the batcher and of the 2D scene are free of the graphics stack
+# too; they need only glm.
 find_package(glm CONFIG REQUIRED)
 add_executable(batch_tests
     batch_geometry_test.cpp
-    clip_test.cpp
+    scene_2d_test.cpp
     ${CMAKE_SOURCE_DIR}/Engine/src/batch_geometry.cpp
-    ${CMAKE_SOURCE_DIR}/Engine/frontends/js/clip.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/src/scene_2d.cpp
 )
 target_include_directories(batch_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/Engine/include
     ${CMAKE_SOURCE_DIR}/Engine/include/Atmospheric
-    ${CMAKE_SOURCE_DIR}/Engine/frontends/js
 )
 target_link_libraries(batch_tests PRIVATE Catch2::Catch2WithMain glm::glm)
 catch_discover_tests(batch_tests)

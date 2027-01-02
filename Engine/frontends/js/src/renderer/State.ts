@@ -14,9 +14,6 @@ const CLOCKWISE_FRONT = 8;
  * gives), and with `culling` or `cullMode`, one side is left out.
  */
 export class State {
-    /** Whether any state has ever asked for depth. */
-    static _usesDepth = false;
-
     blend = true;
     /** With `depthTest`: whether others are tested against what this draws. */
     depthMask = true;
@@ -26,7 +23,8 @@ export class State {
     /** Moves the depth by this many of its smallest steps, for what lies on a surface. */
     polygonOffset = 0;
     private _blendMode: BlendMode = 'normal';
-    private _depthTest = false;
+    /** Only what is nearer than what is there is drawn. */
+    depthTest = false;
 
     get blendMode(): BlendMode {
         return this._blendMode;
@@ -34,14 +32,6 @@ export class State {
     set blendMode(value: BlendMode) {
         this.blend = value !== 'none';
         this._blendMode = value;
-    }
-
-    get depthTest(): boolean {
-        return this._depthTest;
-    }
-    set depthTest(value: boolean) {
-        this._depthTest = value;
-        if (value) State._usesDepth = true;
     }
 
     /** The side that is left out. */
@@ -56,11 +46,11 @@ export class State {
 
     /** False when the engine has to be told more than the blend mode. */
     get _isPlain(): boolean {
-        return !this._depthTest && !this.culling;
+        return !this.depthTest && !this.culling;
     }
     get _flags(): number {
         let flags = 0;
-        if (this._depthTest) flags |= this.depthMask ? TEST_DEPTH | WRITE_DEPTH : TEST_DEPTH;
+        if (this.depthTest) flags |= this.depthMask ? TEST_DEPTH | WRITE_DEPTH : TEST_DEPTH;
         if (this.culling) flags |= this.clockwiseFrontFace ? CULL_BACK | CLOCKWISE_FRONT : CULL_BACK;
         return flags;
     }

@@ -2,6 +2,9 @@
 #include "Atmospheric/gfx_factory.hpp"
 #include "Atmospheric/renderer.hpp"
 #include "bindings.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
 
 using emscripten::val;
 
@@ -116,7 +119,9 @@ static uintptr_t ReserveDisplayList(size_t words) {
 }
 
 static void CommitDisplayList(size_t words) {
-    JsApplication::Get()->GetStage()->Commit(words);
+    StageDrawable* stage = JsApplication::Get()->GetStage();
+    stage->Commit(words);
+    stage->GetScene().NextFrame();
 }
 
 static void DrawDisplayListNow(size_t words) {
@@ -125,8 +130,60 @@ static void DrawDisplayListNow(size_t words) {
     stage->DrawNow();
 }
 
-static uint32_t CreateGeometry() {
-    return JsApplication::Get()->GetStage()->CreateGeometry();
+// ===== Scene (see scene_2d.hpp; src/scene/nodes.ts writes its columns) =====
+
+static Scene2D& GetScene() {
+    return JsApplication::Get()->GetStage()->GetScene();
+}
+
+static const uint32_t* WordsAt(uintptr_t pointer) {
+    return reinterpret_cast<const uint32_t*>(pointer);
+}
+
+// The columns one after the other, in the order of Scene2DColumns.
+static void SetSceneColumns(val pointers, uint32_t capacity) {
+    const auto at = emscripten::vecFromJSArray<uint32_t>(pointers);
+    Scene2DColumns columns;
+    columns.place = reinterpret_cast<const double*>(static_cast<uintptr_t>(at[0]));
+    columns.extra = reinterpret_cast<const double*>(static_cast<uintptr_t>(at[1]));
+    columns.look = WordsAt(at[2]);
+    columns.state = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(at[3]));
+    columns.changed = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(at[4]));
+    columns.frames = WordsAt(at[5]);
+    columns.textures = WordsAt(at[6]);
+    columns.capacity = capacity;
+    GetScene().SetColumns(columns);
+}
+
+// For each container: its node, how many children it has, and their nodes.
+static void SetSceneChildren(uintptr_t lists, size_t words) {
+    const uint32_t* word = WordsAt(lists);
+    const uint32_t* end = word + words;
+    while (word + 2 <= end) {
+        const uint32_t node = *word++;
+        const size_t count = std::min<size_t>(*word++, end - word);
+        GetScene().SetChildren(node, { word, count });
+        word += count;
+    }
+}
+
+static void ReleaseSceneNode(uint32_t node) {
+    GetScene().Release(node);
+}
+
+static void SceneFrameChanged(uint32_t frame) {
+    GetScene().FrameChanged(frame);
+}
+
+// Where to find: how many words of stale nodes, where; how many slots, where.
+static uintptr_t PrepareScene(uint32_t root, uint32_t blend) {
+    static std::array<uint32_t, 4> result;
+    const Scene2D::Prepared prepared = GetScene().Prepare(root, static_cast<BlendMode>(blend));
+    result = { static_cast<uint32_t>(prepared.missing.size()),
+               static_cast<uint32_t>(reinterpret_cast<uintptr_t>(prepared.missing.data())),
+               static_cast<uint32_t>(prepared.slots.size()),
+               static_cast<uint32_t>(reinterpret_cast<uintptr_t>(prepared.slots.data())) };
+    return reinterpret_cast<uintptr_t>(result.data());
 }
 
 static void SetGeometry(
@@ -134,10 +191,11 @@ static void SetGeometry(
 ) {
     const auto* p = reinterpret_cast<const glm::vec2*>(positions);
     const auto* t = reinterpret_cast<const glm::vec2*>(uvs);
-    const auto* i = reinterpret_cast<const uint32_t*>(indices);
-    StageGeometry geometry{ .positions = { p, p + vertexCount },
-                            .uvs = { t, t + vertexCount },
-                            .indices = { i, i + indexCount } };
+    const uint32_t* i = WordsAt(indices);
+    Scene2DGeometry geometry;
+    geometry.positions = { p, p + vertexCount };
+    geometry.uvs = { t, t + vertexCount };
+    geometry.indices = { i, i + indexCount };
     // Indices come from the page: a stray one must not read past the vertices.
     for (uint32_t index : geometry.indices) {
         if (index >= vertexCount) {
@@ -146,11 +204,25 @@ static void SetGeometry(
             break;
         }
     }
-    JsApplication::Get()->GetStage()->SetGeometry(id, std::move(geometry));
+    GetScene().SetGeometry(id, std::move(geometry));
+}
+
+// Each part: first index, how many, slot, tint, and its alpha as a float.
+static void SetGeometryParts(uint32_t id, uintptr_t words, size_t count) {
+    const uint32_t* word = WordsAt(words);
+    std::vector<Scene2DGeometry::Part> parts(count);
+    for (Scene2DGeometry::Part& part : parts) {
+        part.firstIndex = *word++;
+        part.indexCount = *word++;
+        part.slot = *word++;
+        part.tint = *word++;
+        part.alpha = std::bit_cast<float>(*word++);
+    }
+    GetScene().SetParts(id, std::move(parts));
 }
 
 static void DestroyGeometry(uint32_t id) {
-    JsApplication::Get()->GetStage()->DestroyGeometry(id);
+    GetScene().DestroyGeometry(id);
 }
 
 // ===== World rendering =====
@@ -234,8 +306,13 @@ EMSCRIPTEN_BINDINGS(atmospheric_graphics) {
 
     emscripten::function("reserveDisplayList", &ReserveDisplayList);
     emscripten::function("commitDisplayList", &CommitDisplayList);
-    emscripten::function("createGeometry", &CreateGeometry);
+    emscripten::function("setSceneColumns", &SetSceneColumns);
+    emscripten::function("setSceneChildren", &SetSceneChildren);
+    emscripten::function("releaseSceneNode", &ReleaseSceneNode);
+    emscripten::function("sceneFrameChanged", &SceneFrameChanged);
+    emscripten::function("prepareScene", &PrepareScene);
     emscripten::function("setGeometry", &SetGeometry);
+    emscripten::function("setGeometryParts", &SetGeometryParts);
     emscripten::function("destroyGeometry", &DestroyGeometry);
 
     emscripten::function("setClearColor", &SetClearColor);

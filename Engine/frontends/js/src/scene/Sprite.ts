@@ -5,6 +5,7 @@ import type { DisplayList } from '../renderer/DisplayList.js';
 import { Texture, type TextureSourceLike } from '../textures/Texture.js';
 import { type BlendMode, type ContainerOptions, type DestroyOptions, applyOptions } from './Container.js';
 import { AnchoredView } from './ViewContainer.js';
+import { showNothing, showTexture } from './nodes.js';
 
 export interface SpriteOptions extends ContainerOptions {
     texture?: Texture;
@@ -14,8 +15,10 @@ export interface SpriteOptions extends ContainerOptions {
 
 export class Sprite extends AnchoredView {
     private _texture: Texture = Texture.EMPTY;
-    private _bounds = new Bounds();
-    private _boundsDirty = true;
+    private _bounds?: Bounds;
+    /** The texture, and the version of it, that the bounds are of. */
+    private _boundsOf: Texture | null = null;
+    private _boundsVersion = 0;
     /** A size asked for before the picture was there, or to keep when it changes. */
     private _width = 0;
     private _height = 0;
@@ -42,26 +45,41 @@ export class Sprite extends AnchoredView {
     set texture(value: Texture) {
         const texture = value ?? Texture.EMPTY;
         if (texture === this._texture) return;
-        this._texture.off('update', this.onTextureUpdate, this);
+        if (this._follows) this._texture.off('update', this.keepSize, this);
         this._texture = texture;
-        texture.on('update', this.onTextureUpdate, this);
-        this.onTextureUpdate();
+        if (this._follows) texture.on('update', this.keepSize, this);
+        this.keepSize();
+        if (texture === Texture.EMPTY) showNothing(this._id);
+        else showTexture(this._id, texture);
     }
 
-    private onTextureUpdate(): void {
-        this._boundsDirty = true;
+    /** A size that was asked for is kept when the texture gets another one. */
+    private _follows = false;
+    private keepSize(): void {
         if (this._width) this.width = this._width;
         if (this._height) this.height = this._height;
     }
+    private follow(): void {
+        if (this._follows) return;
+        this._follows = true;
+        this._texture.on('update', this.keepSize, this);
+    }
 
     protected override onViewChange(): void {
-        this._boundsDirty = true;
+        this._boundsOf = null;
+    }
+
+    override _describe(): void {
+        if (this._texture === Texture.EMPTY) showNothing(this._id);
+        else showTexture(this._id, this._texture);
     }
 
     /** The size of the whole picture, trimmed edges included. */
     get bounds(): Bounds {
-        if (this._boundsDirty) {
-            this._boundsDirty = false;
+        this._bounds ??= new Bounds();
+        if (this._boundsOf !== this._texture || this._boundsVersion !== this._texture._version) {
+            this._boundsOf = this._texture;
+            this._boundsVersion = this._texture._version;
             const { width, height } = this._texture.orig;
             const { _x: ax, _y: ay } = this._anchor;
             this._bounds.set(-ax * width, -ay * height, (1 - ax) * width, (1 - ay) * height);
@@ -85,6 +103,7 @@ export class Sprite extends AnchoredView {
         const size = this._texture.orig.width;
         this.scale.x = size ? (value / size) * (Math.sign(this.scale.x) || 1) : Math.sign(this.scale.x) || 1;
         this._width = value;
+        this.follow();
     }
 
     override get height(): number {
@@ -94,6 +113,7 @@ export class Sprite extends AnchoredView {
         const size = this._texture.orig.height;
         this.scale.y = size ? (value / size) * (Math.sign(this.scale.y) || 1) : Math.sign(this.scale.y) || 1;
         this._height = value;
+        this.follow();
     }
 
     override setSize(value: number | { width: number; height?: number }, height?: number): void {
@@ -120,7 +140,7 @@ export class Sprite extends AnchoredView {
     override destroy(options: DestroyOptions = false): void {
         if (this.destroyed) return;
         const texture = this._texture;
-        texture.off('update', this.onTextureUpdate, this);
+        if (this._follows) texture.off('update', this.keepSize, this);
         super.destroy(options);
         const withTexture = typeof options === 'boolean' ? options : options?.texture;
         const withSource = typeof options === 'boolean' ? options : options?.textureSource;

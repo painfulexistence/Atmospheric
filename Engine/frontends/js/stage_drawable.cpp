@@ -15,6 +15,18 @@ void StageDrawable::OnAttach() {
     GraphicsSubsystem::Get()->RegisterCanvasDrawable(this);
 }
 
+StageDrawable::~StageDrawable() {
+    // Its buffers belong to the renderer, and are gone when that is.
+    if (!GraphicsSubsystem::Get()) static_cast<void>(_scene.release());
+}
+
+Scene2D& StageDrawable::GetScene() {
+    if (!_scene) {
+        _scene = std::make_unique<Scene2D>(GraphicsSubsystem::Get()->renderer->GetBatchRenderer()->GetShaders());
+    }
+    return *_scene;
+}
+
 void StageDrawable::OnDetach() {
     if (GraphicsSubsystem::Get()) GraphicsSubsystem::Get()->UnregisterCanvasDrawable(this);
 }
@@ -34,20 +46,6 @@ void StageDrawable::DrawNow() {
     _listSize = 0;
 }
 
-uint32_t StageDrawable::CreateGeometry() {
-    _geometries[_nextGeometry] = {};
-    return _nextGeometry++;
-}
-
-void StageDrawable::SetGeometry(uint32_t id, StageGeometry geometry) {
-    auto it = _geometries.find(id);
-    if (it != _geometries.end()) it->second = std::move(geometry);
-}
-
-void StageDrawable::DestroyGeometry(uint32_t id) {
-    _geometries.erase(id);
-}
-
 void StageDrawable::Flush(BatchRenderer2D* renderer) {
     if (_indices.empty()) return;
     renderer->SetBlendMode(_blend);
@@ -63,17 +61,21 @@ void StageDrawable::UseState(BatchRenderer2D* renderer, uint32_t texture, BlendM
     _blend = blend;
 }
 
-// Queues polygons that lie under the current masks.
-void StageDrawable::AppendMasked(std::vector<Polygon> polygons) {
-    for (const Clip& clip : _clips) {
-        std::vector<Polygon> kept;
-        for (Polygon& polygon : polygons)
-            clip.Apply(std::move(polygon), kept);
-        polygons.swap(kept);
+void StageDrawable::DrawBranch(BatchRenderer2D* renderer, const uint32_t*& word) {
+    const uint32_t root = *word++;
+    const uint32_t run = *word++;
+    Scene2D::Placement placement;
+    placement.color = UnpackColor(*word++);
+    for (glm::vec2* v : { &placement.projectionScale,
+                          &placement.projectionOffset,
+                          &placement.xAxis,
+                          &placement.yAxis,
+                          &placement.origin }) {
+        v->x = std::bit_cast<float>(*word++);
+        v->y = std::bit_cast<float>(*word++);
     }
-    Weld(polygons);
-    for (const Polygon& polygon : polygons)
-        Triangulate(polygon, _vertices, _indices);
+    Flush(renderer);
+    GetScene().Draw(*renderer, root, run, placement);
 }
 
 void StageDrawable::Draw(BatchRenderer2D* renderer) {
@@ -85,7 +87,6 @@ void StageDrawable::Draw(BatchRenderer2D* renderer) {
         return glm::vec2(x, readFloat());
     };
 
-    _clips.clear();
     _targets.clear();
     while (word < end) {
         switch (static_cast<Op>(*word++)) {
@@ -101,17 +102,13 @@ void StageDrawable::Draw(BatchRenderer2D* renderer) {
             }
             for (BatchVertex& v : corners)
                 v.uv = readPoint();
-            if (_clips.empty()) {
-                const auto first = static_cast<uint32_t>(_vertices.size());
-                _vertices.insert(_vertices.end(), corners, corners + 4);
-                _indices.insert(_indices.end(), { first, first + 1, first + 2, first, first + 2, first + 3 });
-            } else {
-                AppendMasked({ Polygon(corners, corners + 4) });
-            }
+            const auto first = static_cast<uint32_t>(_vertices.size());
+            _vertices.insert(_vertices.end(), corners, corners + 4);
+            _indices.insert(_indices.end(), { first, first + 1, first + 2, first, first + 2, first + 3 });
             break;
         }
         case Op::Geometry: {
-            auto it = _geometries.find(*word++);
+            const Scene2DGeometry* geometry = GetScene().GetGeometry(*word++);
             const uint32_t firstIndex = *word++;
             const uint32_t indexCount = *word++;
             const uint32_t texture = *word++;
@@ -120,8 +117,8 @@ void StageDrawable::Draw(BatchRenderer2D* renderer) {
             const glm::vec2 xAxis = readPoint();
             const glm::vec2 yAxis = readPoint();
             const glm::vec2 origin = readPoint();
-            if (it == _geometries.end()) break;
-            const StageGeometry& g = it->second;
+            if (!geometry) break;
+            const Scene2DGeometry& g = *geometry;
             if (static_cast<size_t>(firstIndex) + indexCount > g.indices.size()) break;
 
             auto vertexAt = [&](uint32_t i) {
@@ -134,13 +131,6 @@ void StageDrawable::Draw(BatchRenderer2D* renderer) {
                 return v;
             };
             const uint32_t* indices = g.indices.data() + firstIndex;
-            if (!_clips.empty()) {
-                std::vector<Polygon> triangles;
-                for (uint32_t i = 0; i + 2 < indexCount; i += 3)
-                    triangles.push_back({ vertexAt(indices[i]), vertexAt(indices[i + 1]), vertexAt(indices[i + 2]) });
-                AppendMasked(std::move(triangles));
-                break;
-            }
             // Copy the range of vertices this part uses, not the whole geometry.
             uint32_t low = UINT32_MAX;
             uint32_t high = 0;
@@ -155,24 +145,33 @@ void StageDrawable::Draw(BatchRenderer2D* renderer) {
                 _indices.push_back(first + indices[i] - low);
             break;
         }
-        case Op::ClipPush: {
-            Clip& clip = _clips.emplace_back(*word++ != 0);
+        case Op::Branch:
+            DrawBranch(renderer, word);
+            break;
+        case Op::MaskPush: {
+            Flush(renderer);
+            const bool isInverse = *word++ != 0;
             const uint32_t pieces = *word++;
             for (uint32_t i = 0; i < pieces; ++i) {
-                std::vector<glm::vec2> points(*word++);
-                for (glm::vec2& p : points)
-                    p = readPoint();
-                clip.AddPiece(std::move(points));
+                const auto first = static_cast<uint32_t>(_vertices.size());
+                const uint32_t corners = *word++;
+                for (uint32_t k = 0; k < corners; ++k) {
+                    _vertices.push_back({ .position = glm::vec3(readPoint(), 0.0f), .color = glm::vec4(1.0f) });
+                    if (k >= 2) _indices.insert(_indices.end(), { first, first + k - 1, first + k });
+                }
             }
+            renderer->PushMask(_vertices, _indices, isInverse);
+            _vertices.clear();
+            _indices.clear();
             break;
         }
-        case Op::ClipPop:
-            if (!_clips.empty()) _clips.pop_back();
+        case Op::MaskPop:
+            Flush(renderer);
+            renderer->PopMask();
             break;
         case Op::TargetPush: {
             Flush(renderer);
-            Target& next = _targets.emplace_back();
-            CanvasTarget& target = next.target;
+            CanvasTarget& target = _targets.emplace_back();
             target.textureID = *word++;
             target.size.x = static_cast<int>(*word++);
             target.size.y = static_cast<int>(*word++);
@@ -181,19 +180,17 @@ void StageDrawable::Draw(BatchRenderer2D* renderer) {
                 target.clearColor[i] = readFloat();
             target.origin = readPoint();
             target.extent = readPoint();
-            next.clipsOutside.swap(_clips);
             renderer->SetTarget(target);
             break;
         }
         case Op::TargetPop: {
             if (_targets.empty()) break;
             Flush(renderer);
-            _clips.swap(_targets.back().clipsOutside);
             _targets.pop_back();
             if (_targets.empty()) {
                 renderer->ResetTarget();
             } else {
-                CanvasTarget target = _targets.back().target;
+                CanvasTarget target = _targets.back();
                 target.clear = false;
                 renderer->SetTarget(target);
             }

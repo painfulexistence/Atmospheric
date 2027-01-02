@@ -102,6 +102,16 @@ stage; effects over the world are `world.setPostProcess`.
   on the canvas, in filters and in textures. The stage has a depth of its own, apart from the world's.
 - **Smooth edges**: `antialias` of a filter and of a `RenderTexture`, four samples for each pixel.
 
+## Speed
+
+The stage lives in the engine's memory, so nothing walks through it again in every frame: the engine looks only at what
+was changed, and keeps drawings on the graphics card. With everything on the move it takes the page half the time that
+PixiJS needs, or less; `test/browser/speed.test.ts` measures both.
+
+- **When nothing has changed**, the ticker does not draw at all. So read the canvas only right after `app.render()`, or
+  set `app.renderer.skipsSameFrames = false`. With an `app.world`, every frame is drawn.
+- **`onRender`** of a container is a call into JavaScript for each one, as in PixiJS.
+
 ## What PixiJS does not have
 
 | | |
@@ -120,8 +130,6 @@ These warn in the console once, throw an error that says so, or are not exported
 
 - **Styles for tags** in a text.
 - **Storage that a shader writes to**, and compute shaders.
-- **Depth across a mask**: what a mask cuts is drawn apart, so meshes sort by depth among themselves under one mask,
-  and not with meshes outside it.
 
 One page can run one application per loaded module; `destroy` it before you start the next.
 
@@ -138,7 +146,7 @@ npm run test:browser
 ```
 
 needs the modules and a Chromium (`npx playwright install chromium`, or `CHROMIUM_PATH`). It draws the same scenes with
-PixiJS and with every module that is there and compares the pictures, then tries pointer, keys, physics, sound,
+PixiJS and with every module that is there and compares the pictures and the time they take, then tries pointer, keys, physics, sound,
 resizing, reading pictures back and the Vite plugin. The pictures are left in `test/browser/out/`.
 
 ## Inside
@@ -147,6 +155,8 @@ resizing, reading pictures back and the Vite plugin. The pictures are left in `t
 | --- | --- |
 | `bindings/` | The engine's classes for JavaScript (embind), file by file like `frontends/lua/bindings` |
 | `js_application.*` | An `Application` that the browser's loop drives |
-| `stage_drawable.*`, `clip.*` | Draw the stage. Every frame `src/renderer/DisplayList.ts` writes it as one block of numbers, so that not every sprite is a call into WebAssembly |
+| `src/scene/nodes.ts` | Where containers keep their numbers: in columns in the engine's memory. `sprite.x = 5` writes one number there, and that it changed |
+| `Scene2D` in the engine | Works out what of it has to be placed, written and sent again, and draws whole branches of the stage at once |
+| `stage_drawable.*` | Draws the stage from a short list that `src/renderer/DisplayList.ts` writes: branches, and between them the filters, masks and shaders |
 | `CanvasShaders` in the engine | Compiles the shaders of the stage and draws with them, on both backends |
 | `src/` | The TypeScript side |

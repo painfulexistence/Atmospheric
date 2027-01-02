@@ -1,3 +1,4 @@
+import { NO_SLOT } from '../scene/nodes.js';
 import { EventEmitter } from 'eventemitter3';
 import { uid, warnOnce } from '../utils.js';
 import { type ScaleMode, TextureStyle, type TextureStyleOptions, type WrapMode } from './TextureStyle.js';
@@ -58,6 +59,8 @@ export class TextureSource<T = TextureResource> extends EventEmitter {
     label: string;
     uploadMethodId = 'unknown';
     destroyed = false;
+    /** Where the engine looks for its texture (scene/nodes.ts). */
+    _slot = NO_SLOT;
     alphaMode: AlphaMode;
     format: string;
     /** Goes up with every change, so a renderer knows when to upload again. */

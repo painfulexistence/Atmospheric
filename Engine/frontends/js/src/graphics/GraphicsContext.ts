@@ -18,7 +18,7 @@ import {
     toStrokeStyle,
 } from './FillStyle.js';
 import { GraphicsPath, type PathShape } from './GraphicsPath.js';
-import { type GeometryBatch, buildGeometry, maskPiecesOf, shapesOf } from './buildGeometry.js';
+import { buildGeometry, maskPiecesOf, shapesOf } from './buildGeometry.js';
 import type { RoundedPoint } from './tessellate.js';
 
 export type GraphicsInstruction =
@@ -63,12 +63,15 @@ export class GraphicsContext extends EventEmitter<{ update: [GraphicsContext]; d
     private moved = false;
     private _bounds: Bounds | null = null;
     private masks: number[][] | null = null;
-    private built: { geometry: StageGeometry; batches: GeometryBatch[]; pixel: number } | null = null;
+    private built: { geometry: StageGeometry; pixel: number } | null = null;
+    /** Whether any line is always one pixel wide. */
+    _hasPixelLines = false;
     private stale = true;
 
     clone(): GraphicsContext {
         const copy = new GraphicsContext();
         copy.instructions = this.instructions.map((instruction) => ({ ...instruction }));
+        copy._hasPixelLines = this._hasPixelLines;
         copy.path_ = this.path_.clone();
         copy._transform = this._transform.clone();
         copy._fillStyle = { ...this._fillStyle };
@@ -165,6 +168,7 @@ export class GraphicsContext extends EventEmitter<{ update: [GraphicsContext]; d
         const path = this.take('fill');
         if (style !== undefined && style !== null) this.strokeStyle = style;
         this.instructions.push({ action: 'stroke', style: this._strokeStyle, path });
+        this._hasPixelLines ||= this._strokeStyle.pixelLine;
         return this.changed();
     }
 
@@ -326,6 +330,7 @@ export class GraphicsContext extends EventEmitter<{ update: [GraphicsContext]; d
     clear(): this {
         this.path_.clear();
         this.instructions = [];
+        this._hasPixelLines = false;
         this._transform.identity();
         return this.changed();
     }
@@ -380,19 +385,16 @@ export class GraphicsContext extends EventEmitter<{ update: [GraphicsContext]; d
         return this.masks;
     }
 
-    private get hasPixelLines(): boolean {
-        return this.instructions.some((i) => i.action === 'stroke' && i.style.pixelLine);
-    }
-
     /** The triangles; `pixel` is how wide a pixel of the screen is in this drawing's space. */
-    _build(pixel: number): { geometry: StageGeometry; batches: GeometryBatch[] } {
-        const width = this.stale || !this.built || this.hasPixelLines ? pixel : this.built.pixel;
+    _build(pixel: number): StageGeometry {
+        const width = this.stale || !this.built || this._hasPixelLines ? pixel : this.built.pixel;
         if (!this.built || this.stale || this.built.pixel !== width) {
             const geometry = this.built?.geometry ?? new StageGeometry();
-            this.built = { geometry, batches: buildGeometry(this.instructions, geometry, width), pixel: width };
+            geometry.parts = buildGeometry(this.instructions, geometry, width);
+            this.built = { geometry, pixel: width };
             this.stale = false;
         }
-        return this.built;
+        return this.built.geometry;
     }
 
     destroy(_options?: unknown): void {

@@ -64,7 +64,9 @@ export class Harness {
         const problems: string[] = [];
         page.on('pageerror', (error) => problems.push(String(error)));
         page.on('console', (message) => {
-            if (message.type() === 'error') problems.push(message.text());
+            // What WebGPU does not accept is only a warning there, and then nothing is drawn.
+            const isInvalid = message.type() === 'warning' && /\binvalid\b|WGSL/i.test(message.text());
+            if (message.type() === 'error' || isInvalid) problems.push(message.text());
         });
         await page.goto(`${this.origin}test/browser/index.html?${new URLSearchParams(query)}`);
         await page.waitForFunction('window.ready === true', undefined, { timeout: 60_000 }).catch((error) => {

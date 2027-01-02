@@ -146,7 +146,7 @@ GpuPipeline GpuPipelineBuilder::build() {
     WGPUColorTargetState colorTarget{};
     colorTarget.format = _colorFmt;
     colorTarget.blend = (_blend == GpuPipelineBuilder::Blend::None) ? nullptr : &blendState;
-    colorTarget.writeMask = WGPUColorWriteMask_All;
+    colorTarget.writeMask = _writesColor ? WGPUColorWriteMask_All : WGPUColorWriteMask_None;
 
     WGPUFragmentState frag{};
     frag.module = shader;
@@ -191,11 +191,13 @@ GpuPipeline GpuPipelineBuilder::build() {
     // Depth stencil (optional)
     WGPUDepthStencilState depthStencil{};
     if (_depthEnabled) {
-        depthStencil.format = WGPUTextureFormat_Depth32Float;
+        depthStencil.format = _depthFormat;
         depthStencil.depthWriteEnabled = _depthWrite ? WGPUOptionalBool_True : WGPUOptionalBool_False;
         depthStencil.depthCompare = _depthCompare;
-        depthStencil.stencilFront.compare = WGPUCompareFunction_Always;
-        depthStencil.stencilBack.compare = WGPUCompareFunction_Always;
+        depthStencil.stencilFront = _stencil;
+        if (_depthFormat == WGPUTextureFormat_Depth32Float)
+            depthStencil.stencilFront.compare = WGPUCompareFunction_Always;
+        depthStencil.stencilBack = depthStencil.stencilFront;
         depthStencil.stencilReadMask = 0xFFFFFFFFu;
         depthStencil.stencilWriteMask = 0xFFFFFFFFu;
     }

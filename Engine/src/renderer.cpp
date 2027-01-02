@@ -512,7 +512,7 @@ void Renderer::DrawCanvas(const std::function<void(BatchRenderer2D*)>& draw) {
     BatchRenderer2D* batch = GetBatchRenderer();
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
-        batch->StartBatch();
+        batch->BeginCommands(glm::mat4(1.0f));
         draw(batch);
         batch->SetBlendMode(BlendMode::Alpha);
         const auto commands = batch->DrainToCommands();
@@ -2740,7 +2740,7 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
         // Drain through BatchRenderer2D's CPU path, same as CanvasPass.
         std::vector<BatchDrawCommand> allCommands;
         auto* br = renderer.GetBatchRenderer();
-        br->StartBatch();
+        br->BeginCommands(viewProj);
         for (auto* drawable : worldDrawables)
             drawable->Draw(br);
         allCommands = br->DrainToCommands();
@@ -2869,7 +2869,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         std::vector<BatchDrawCommand> allCommands;
         if (!drawables2D.empty()) {
             auto* br = renderer.GetBatchRenderer();
-            br->StartBatch();
+            br->BeginCommands(viewProj);
             for (auto* drawable : drawables2D)
                 drawable->Draw(br);
             auto drained = br->DrainToCommands();
@@ -3151,7 +3151,9 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
         // via BatchRenderer2D's CPU path, matching what the GL path below
         // does by calling DrawGeometry() with cmd.transform directly.
         auto* br = renderer.GetBatchRenderer();
-        br->StartBatch();
+        auto logicalSize = Window::Get()->GetLogicalSize();
+        glm::mat4 projection = glm::ortho(0.0f, (float)logicalSize.width, (float)logicalSize.height, 0.0f, -1.0f, 1.0f);
+        br->BeginCommands(projection);
         for (auto* drawable : CollectUIDrawables(ctx))
             drawable->Draw(br);
         br->SetBlendMode(BlendMode::Alpha);
@@ -3168,9 +3170,6 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
 
         WGPUTexture swapchain = GfxFactory::GetCurrentSwapchainTexture();
         if (!swapchain) return;// surface not ready (device still initializing)
-
-        auto logicalSize = Window::Get()->GetLogicalSize();
-        glm::mat4 projection = glm::ortho(0.0f, (float)logicalSize.width, (float)logicalSize.height, 0.0f, -1.0f, 1.0f);
 
         // UIPass runs after PostProcessPass, which has already resolved
         // sceneRT to the swapchain — drawn onto that directly, over what is there.

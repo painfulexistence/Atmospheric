@@ -1,22 +1,12 @@
 import earcut from 'earcut';
 import { Matrix } from '../maths/Matrix.js';
 import { Polygon } from '../maths/shapes.js';
-import type { StageGeometry } from '../renderer/StageGeometry.js';
+import type { GeometryPart, StageGeometry } from '../renderer/StageGeometry.js';
 import { Texture } from '../textures/Texture.js';
-import type { TextureSource } from '../textures/TextureSource.js';
 import { type ConvertedFillStyle, type ConvertedStrokeStyle, FillGradient } from './FillStyle.js';
 import type { GraphicsInstruction } from './GraphicsContext.js';
 import type { PathShape } from './GraphicsPath.js';
 import { buildLine } from './tessellate.js';
-
-/** Triangles that share a texture, a colour and an opacity. */
-export interface GeometryBatch {
-    firstIndex: number;
-    indexCount: number;
-    source: TextureSource | null;
-    color: number;
-    alpha: number;
-}
 
 function outlineOf({ shape, transform }: PathShape): number[] {
     const points = shape.outline();
@@ -233,11 +223,11 @@ export function buildGeometry(
     instructions: readonly GraphicsInstruction[],
     geometry: StageGeometry,
     pixel: number,
-): GeometryBatch[] {
+): GeometryPart[] {
     const positions: number[] = [];
     const uvs: number[] = [];
     const indices: number[] = [];
-    const batches: GeometryBatch[] = [];
+    const batches: GeometryPart[] = [];
 
     const close = (texture: Texture, color: number, alpha: number, firstIndex: number): void => {
         const indexCount = indices.length - firstIndex;
