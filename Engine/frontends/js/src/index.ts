@@ -26,6 +26,7 @@ export { AlphaFilter } from './filters/AlphaFilter.js';
 export { BlurFilter, type BlurFilterOptions, BlurFilterPass } from './filters/BlurFilter.js';
 export { type ColorMatrix, ColorMatrixFilter } from './filters/ColorMatrixFilter.js';
 export { DisplacementFilter, type DisplacementFilterOptions } from './filters/DisplacementFilter.js';
+export { BlendModeFilter, type BlendModeFilterOptions } from './filters/BlendModeFilter.js';
 export { Filter, type FilterOptions } from './filters/Filter.js';
 export { FilterSystem, type RenderSurface } from './filters/FilterSystem.js';
 export { NoiseFilter } from './filters/NoiseFilter.js';
@@ -50,7 +51,8 @@ export { Circle, Ellipse, Polygon, Rectangle, RoundedRectangle, type ShapePrimit
 export const DEG_TO_RAD = Math.PI / 180;
 export const RAD_TO_DEG = 180 / Math.PI;
 
-export { Buffer, BufferUsage, type TypedArray } from './renderer/Buffer.js';
+export { BindGroup } from './renderer/BindGroup.js';
+export { Buffer, BufferResource, BufferUsage, type TypedArray } from './renderer/Buffer.js';
 export { ExtractSystem, type ExtractOptions, type GenerateTextureOptions } from './renderer/Extract.js';
 export {
     type Attribute,
@@ -62,7 +64,7 @@ export {
 } from './renderer/Geometry.js';
 export { GlProgram, type GlProgramOptions, GpuProgram, type GpuProgramOptions } from './renderer/programs.js';
 export { Shader, type ShaderOptions, type ShaderResources } from './renderer/Shader.js';
-export { State } from './renderer/State.js';
+export { type CullMode as CULL_MODES, State } from './renderer/State.js';
 export { type UniformData, UniformGroup } from './renderer/UniformGroup.js';
 export { type RenderOptions, Renderer, RendererType } from './renderer/Renderer.js';
 

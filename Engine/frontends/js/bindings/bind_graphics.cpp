@@ -30,8 +30,9 @@ static void DestroyTexture(uint32_t id) {
     GfxFactory::ReleaseTexture(TextureHandle(id));
 }
 
-static uint32_t CreateCanvasTexture(int width, int height, bool nearest) {
-    return GfxFactory::CreateCanvasTexture(width, height, nearest ? TextureFilter::Nearest : TextureFilter::Linear).id;
+static uint32_t CreateCanvasTexture(int width, int height, bool nearest, bool antialias) {
+    const TextureFilter filter = nearest ? TextureFilter::Nearest : TextureFilter::Linear;
+    return GfxFactory::CreateCanvasTexture(width, height, filter, antialias ? 4 : 1).id;
 }
 
 // Four 32-bit floats a pixel: data for shaders.

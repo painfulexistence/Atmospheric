@@ -32,8 +32,11 @@ struct StageGeometry {
 //             show the rectangle x y w h. Masks outside do not reach in. The colour
 //             to clear with is multiplied by its alpha.
 //   TargetPop
-//   Shader    u shader, u blend, u topology, u indexBuffer, u wideIndices, u first,
-//             u count, u instances, u attributes, then per attribute: u location,
+//   Copy      u texture, i x, i y, i width, i height
+//             Takes that part of what is being drawn on, in pixels from its top left,
+//             as it is so far (CanvasCopy).
+//   Shader    u shader, u blend, u flags, i depthBias, u topology, u indexBuffer,
+//             u wideIndices, u first, u count, u instances, u attributes, then per attribute: u location,
 //             u buffer, u format, u stride, u offset, u perInstance; u words, then
 //             the values of the shader (CanvasShaderDraw). Masks do not cut it.
 //
@@ -48,6 +51,7 @@ public:
         TargetPush = 5,
         TargetPop = 6,
         Shader = 7,
+        Copy = 8,
     };
 
     explicit StageDrawable(GameObject* gameObject) : CanvasDrawable(gameObject) {

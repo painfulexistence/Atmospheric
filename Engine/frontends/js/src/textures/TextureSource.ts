@@ -62,6 +62,8 @@ export class TextureSource<T = TextureResource> extends EventEmitter {
     format: string;
     /** Goes up with every change, so a renderer knows when to upload again. */
     version = 0;
+    /** Drawn into: whether edges are smooth. */
+    readonly antialias: boolean;
 
     private _resource: T;
     private _width = 1;
@@ -72,6 +74,7 @@ export class TextureSource<T = TextureResource> extends EventEmitter {
     constructor(public readonly options: TextureSourceOptions<T> = {}) {
         super();
         this.label = options.label ?? '';
+        this.antialias = options.antialias ?? false;
         this._resource = (options.resource ?? null) as T;
         this._resolution = options.resolution ?? TextureSource.defaultOptions.resolution;
         const { style, scaleMode = TextureSource.defaultOptions.scaleMode } = options;

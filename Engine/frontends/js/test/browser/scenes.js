@@ -132,6 +132,70 @@ struct VSOutput { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<
         },
     });
 
+/** Scenes in which something looks at what is behind it. */
+export const needsBackBuffer = ['behind', 'blendModes'];
+
+/** A mesh shader that takes its depth from the corners, for solid things. */
+const solid = (PIXI) =>
+    PIXI.Shader.from({
+        gl: {
+            vertex: `in vec2 aPosition;
+in float aDepth;
+in vec3 aColor;
+out vec3 vColor;
+uniform mat3 uProjectionMatrix;
+uniform mat3 uWorldTransformMatrix;
+uniform mat3 uTransformMatrix;
+void main() {
+    mat3 mvp = uProjectionMatrix * uWorldTransformMatrix * uTransformMatrix;
+    gl_Position = vec4((mvp * vec3(aPosition, 1.0)).xy, aDepth, 1.0);
+    vColor = aColor;
+}`,
+            fragment: `in vec3 vColor;
+out vec4 finalColor;
+void main() { finalColor = vec4(vColor, 1.0); }`,
+        },
+        gpu: gpu(`${wgslUniforms}
+struct VSOutput { @builtin(position) position: vec4<f32>, @location(0) color: vec3<f32> }
+@vertex fn vertexMain(
+    @location(0) aPosition: vec2<f32>,
+    @location(1) aDepth: f32,
+    @location(2) aColor: vec3<f32>,
+) -> VSOutput {
+    return VSOutput(vec4(place(aPosition).xy, aDepth * 0.5 + 0.5, 1.0), aColor);
+}
+@fragment fn fragmentMain(@location(0) color: vec3<f32>) -> @location(0) vec4<f32> {
+    return vec4(color, 1.0);
+}`),
+    });
+
+/** A cube seen from a corner: its far sides come last, so without depth or culling they win. */
+function cube({ Geometry }) {
+    const corners = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => {
+        const [x, y, z] = [i & 1 ? 1 : -1, i & 2 ? 1 : -1, i & 4 ? 1 : -1];
+        const [cos, sin] = [Math.cos(0.6), Math.sin(0.6)];
+        const [x1, z1] = [x * cos - z * sin, x * sin + z * cos];
+        const [y1, z2] = [y * cos - z1 * sin, y * sin + z1 * cos];
+        return [x1 * 26, y1 * 26, z2 * 0.4];
+    });
+    // Seen from outside, all the same way round.
+    const sides = [[0, 2, 3, 1], [0, 4, 6, 2], [0, 1, 5, 4], [7, 6, 4, 5], [7, 5, 1, 3], [7, 3, 2, 6]];
+    const colors = [[1, 0.3, 0.3], [0.3, 1, 0.3], [0.3, 0.4, 1], [1, 1, 0.3], [0.3, 1, 1], [1, 0.4, 1]];
+    const near = (side) => side.reduce((sum, i) => sum + corners[i][2], 0);
+    const order = [0, 1, 2, 3, 4, 5].sort((a, b) => near(sides[a]) - near(sides[b]));
+    const all = order.flatMap((i) => sides[i].flatMap((corner) => [...corners[corner], ...colors[i]]));
+    const buffer = new Float32Array(all);
+    const attribute = (format, offset) => ({ buffer, format, stride: 24, offset });
+    return new Geometry({
+        attributes: {
+            aPosition: attribute('float32x2', 0),
+            aDepth: attribute('float32', 8),
+            aColor: attribute('float32x3', 12),
+        },
+        indexBuffer: new Uint32Array(order.flatMap((_, i) => [0, 1, 2, 0, 2, 3].map((k) => i * 4 + k))),
+    });
+}
+
 export const scenes = {
     sprites(stage, { Sprite, Texture, Container, Rectangle }) {
         const texture = Texture.from(picture());
@@ -581,5 +645,292 @@ struct VSOutput { @builtin(position) position: vec4<f32>, @location(0) color: ve
         turned.children[0].x = 30;
         turned.updateCacheTexture();
         still.position.set(40, 180);
+    },
+
+    blendModes(stage, { Sprite, Texture, Graphics, Container }) {
+        const modes = [
+            'color', 'color-burn', 'color-dodge', 'darken', 'difference', 'divide',
+            'exclusion', 'hard-light', 'hard-mix', 'lighten', 'linear-burn', 'linear-dodge',
+            'linear-light', 'luminosity', 'negation', 'overlay', 'pin-light', 'saturation',
+            'soft-light', 'subtract', 'vivid-light', 'min', 'max', 'erase',
+        ];
+        const texture = Texture.from(picture());
+        modes.forEach((blendMode, i) => {
+            const cell = at(new Container(), 6 + (i % 6) * 79, 6 + Math.floor(i / 6) * 78);
+            const back = new Graphics();
+            [0xff8030, 0x30a060, 0x3050c0, 0xe0e0d0, 0x202020, 0x907050].forEach((color, k) => {
+                back.rect(0, k * 12, 72, 12).fill(color);
+            });
+            const front = new Container({ blendMode });
+            front.addChild(new Sprite({ texture, x: 4, y: 4, scale: 0.6 }));
+            front.addChild(new Graphics().circle(50, 46, 20).fill({ color: 0xc08040, alpha: 0.7 }));
+            cell.addChild(back, front);
+            stage.addChild(cell);
+        });
+    },
+
+    behind(stage, PIXI) {
+        const { Sprite, Texture, Graphics, Container, Filter, AlphaFilter, RenderTexture } = PIXI;
+        const texture = Texture.from(picture());
+        for (let i = 0; i < 12; i++) {
+            stage.addChild(new Graphics().rect(i * 40, 0, 20, 320).fill(i % 2 ? 0x8ac926 : 0xff595e));
+        }
+        // Glass: shows what is behind it, moved and darker.
+        const glass = Filter.from({
+            gl: {
+                vertex: `in vec2 aPosition;
+out vec2 vTextureCoord;
+uniform vec4 uInputSize;
+uniform vec4 uOutputFrame;
+uniform vec4 uOutputTexture;
+void main() {
+    vec2 position = aPosition * uOutputFrame.zw + uOutputFrame.xy;
+    position.x = position.x * (2.0 / uOutputTexture.x) - 1.0;
+    position.y = position.y * (2.0 * uOutputTexture.z / uOutputTexture.y) - uOutputTexture.z;
+    gl_Position = vec4(position, 0.0, 1.0);
+    vTextureCoord = aPosition * (uOutputFrame.zw * uInputSize.zw);
+}`,
+                fragment: `in vec2 vTextureCoord;
+out vec4 finalColor;
+uniform sampler2D uTexture;
+uniform sampler2D uBackTexture;
+uniform highp vec4 uInputSize;
+void main() {
+    vec2 moved = max(vTextureCoord - vec2(10.0, 0.0) * uInputSize.zw, vec2(0.0));
+    finalColor = texture(uBackTexture, moved) * vec4(0.6, 0.8, 0.9, 1.0) * texture(uTexture, vTextureCoord).a;
+}`,
+            },
+            gpu: gpu(`
+struct GlobalFilterUniforms {
+    uInputSize: vec4<f32>,
+    uInputPixel: vec4<f32>,
+    uInputClamp: vec4<f32>,
+    uOutputFrame: vec4<f32>,
+    uGlobalFrame: vec4<f32>,
+    uOutputTexture: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> gfu: GlobalFilterUniforms;
+@group(0) @binding(1) var uTexture: texture_2d<f32>;
+@group(0) @binding(2) var uSampler: sampler;
+@group(0) @binding(3) var uBackTexture: texture_2d<f32>;
+struct VSOutput { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vertexMain(@location(0) aPosition: vec2<f32>) -> VSOutput {
+    var position = aPosition * gfu.uOutputFrame.zw + gfu.uOutputFrame.xy;
+    position.x = position.x * (2.0 / gfu.uOutputTexture.x) - 1.0;
+    position.y = position.y * (2.0 * gfu.uOutputTexture.z / gfu.uOutputTexture.y) - gfu.uOutputTexture.z;
+    return VSOutput(vec4(position, 0.0, 1.0), aPosition * (gfu.uOutputFrame.zw * gfu.uInputSize.zw));
+}
+@fragment fn fragmentMain(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let moved = max(uv - vec2(10.0, 0.0) * gfu.uInputSize.zw, vec2(0.0));
+    let front = textureSample(uTexture, uSampler, uv);
+    return textureSample(uBackTexture, uSampler, moved) * vec4(0.6, 0.8, 0.9, 1.0) * front.a;
+}`),
+            blendRequired: true,
+            resolution: 'inherit',
+        });
+        const round = () => new Graphics().roundRect(0, 0, 100, 80, 20).fill(0xffffff);
+        const pane = at(round(), 20, 20);
+        pane.filters = [glass];
+        // Partly off the screen, and turned.
+        const corner = at(round(), 430, 20);
+        corner.rotation = 0.3;
+        corner.filters = [glass];
+        // In a picture of its own: what is behind is what was drawn there.
+        const group = at(new Container(), 160, 20);
+        const inner = at(new Sprite({ texture, scale: 1.2 }), 30, 10);
+        inner.blendMode = 'difference';
+        group.addChild(new Graphics().rect(0, 0, 90, 70).fill(0x2060c0), inner);
+        group.filters = [new AlphaFilter({ alpha: 0.9, resolution: 'inherit' })];
+        // Each with what is behind it, its neighbour included.
+        const row = at(new Container(), 280, 20);
+        row.addChild(new Graphics().rect(0, 0, 130, 80).fill(0xa0a040));
+        ['overlay', 'overlay', 'exclusion'].forEach((blendMode, i) => {
+            const one = at(new Graphics().circle(0, 0, 26).fill({ color: 0xff80c0, alpha: 0.8 }), 30 + i * 32, 40);
+            one.blendMode = blendMode;
+            row.addChild(one);
+        });
+        // Under a mask, and faded.
+        const masked = at(new Container({ alpha: 0.8 }), 20, 170);
+        const mask = new Graphics().poly([0, 60, 60, 0, 120, 60, 60, 120]).fill(0xffffff);
+        const lit = new Sprite({ texture: Texture.WHITE, width: 120, height: 120, tint: 0x80ffc0 });
+        lit.blendMode = 'color-burn';
+        masked.addChild(lit, mask);
+        masked.mask = mask;
+        // In a texture that is drawn into.
+        const target = RenderTexture.create({ width: 120, height: 100 });
+        const scene = new Container();
+        const over = at(new Graphics().rect(0, 0, 60, 60).fill(0xc0c0ff), 30, 20);
+        over.blendMode = 'linear-burn';
+        scene.addChild(new Graphics().rect(10, 10, 100, 50).fill(0xffc040), over);
+        window.app.renderer.render({ container: scene, target, clearColor: 0x406040 });
+        stage.addChild(pane, corner, group, row, masked, at(new Sprite(target), 180, 180));
+    },
+
+    depth(stage, PIXI) {
+        const { Mesh, State, Container, AlphaFilter } = PIXI;
+        const geometry = cube(PIXI);
+        const shader = solid(PIXI);
+        const shape = (x, y, options) => {
+            const state = Object.assign(State.for2d(), options);
+            const mesh = at(new Mesh({ geometry, shader, state }), x, y);
+            stage.addChild(mesh);
+            return mesh;
+        };
+        const tested = { depthTest: true, depthMask: true };
+        shape(60, 70, tested);
+        shape(170, 70, {});
+        // Two that reach into each other.
+        shape(270, 70, tested);
+        shape(300, 85, tested).rotation = 0.5;
+        // Seen, but not in the way of what comes after.
+        shape(400, 70, { depthTest: true, depthMask: false });
+        shape(420, 90, tested);
+        shape(60, 190, { culling: true });
+        shape(170, 190, { cullMode: 'front' });
+        shape(280, 190, { cullMode: 'back' }).scale.x = -1;
+        // In a picture of its own. PixiJS gives that no depth, so there it goes without.
+        const group = at(new Container(), 400, 190);
+        const pair = [new Mesh({ geometry, shader }), at(new Mesh({ geometry, shader }), 30, 15)];
+        for (const { state } of pair) Object.assign(state, tested);
+        pair[1].rotation = 0.5;
+        group.addChild(...pair);
+        if (PIXI.World) group.filters = [new AlphaFilter({ antialias: 'inherit' })];
+        // Moved nearer, what lies in the same place wins.
+        const plane = shape(60, 280, tested);
+        plane.scale.set(1.4, 0.4);
+        const sticker = shape(60, 280, { ...tested, polygonOffset: -40 });
+        sticker.scale.set(1.4, 0.4);
+        sticker.skew.set(0.4, 0);
+        stage.addChild(group);
+    },
+
+    blocks(stage, PIXI) {
+        const { Mesh, MeshGeometry, Shader, UniformGroup, Buffer, BufferUsage, BufferResource, BindGroup, Matrix } = PIXI;
+        const geometry = new MeshGeometry({
+            positions: new Float32Array([0, 0, 140, 0, 140, 120, 0, 120]),
+            uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+            indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+        });
+        const isWebGPU = window.app.renderer.name === 'webgpu';
+        const weights = new Float32Array([0.2, 1, 0.5, 0.8]);
+        const colors = new Float32Array([9, 9, 9, 9, 1, 0.4, 0.3, 1, 0.3, 0.8, 1, 1]);
+        const source = `
+uniform sampler2D uTexture;
+layout(std140) uniform look {
+    float uCount;
+    vec2 uShift;
+    vec3 uTint;
+    float uMix;
+    mat3 uTurn;
+    mat2 uSwap;
+    float uWeights[4];
+};
+layout(std140) uniform palette { vec4 uColors[2]; };`;
+        const programs = PIXI.Shader.from({
+            gl: {
+                vertex,
+                fragment: `#version 300 es
+in vec2 vUV;
+out vec4 finalColor;
+${source}
+void main() {
+    vec2 at = uSwap * (uTurn * vec3(vUV, 1.0)).xy + uShift;
+    int band = int(mod(floor(at.x * uCount), 4.0));
+    vec4 color = uColors[int(mod(floor(at.y * uCount), 2.0))];
+    finalColor = vec4(mix(color.rgb, uTint, uMix) * uWeights[band], 1.0);
+}`,
+            },
+            gpu: gpu(`${wgslUniforms}
+struct Look {
+    uCount: f32,
+    uShift: vec2<f32>,
+    uTint: vec3<f32>,
+    uMix: f32,
+    uTurn: mat3x3<f32>,
+    uSwap: mat2x2<f32>,
+}
+struct Palette { uColors: array<vec4<f32>, 2> }
+@group(2) @binding(0) var<uniform> look: Look;
+@group(2) @binding(1) var<uniform> palette: Palette;
+@group(2) @binding(2) var<storage, read> weights: array<f32>;
+struct VSOutput { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vertexMain(@location(0) aPosition: vec2<f32>, @location(1) aUV: vec2<f32>) -> VSOutput {
+    return VSOutput(place(aPosition), aUV);
+}
+@fragment fn fragmentMain(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let at = look.uSwap * (look.uTurn * vec3(uv, 1.0)).xy + look.uShift;
+    let band = u32(floor(at.x * look.uCount)) % arrayLength(&weights);
+    let color = palette.uColors[u32(floor(at.y * look.uCount)) % 2u];
+    return vec4(mix(color.rgb, look.uTint, look.uMix) * weights[band], 1.0);
+}`),
+        });
+        const { glProgram, gpuProgram } = programs;
+        const look = new UniformGroup(
+            {
+                uCount: { value: 6, type: 'f32' },
+                uShift: { value: [0.5, 1], type: 'vec2<f32>' },
+                uTint: { value: [0.9, 0.8, 0.2], type: 'vec3<f32>' },
+                uMix: { value: 0.25, type: 'f32' },
+                uTurn: { value: new Matrix().rotate(0.3), type: 'mat3x3<f32>' },
+                uSwap: { value: new Float32Array([0, 1, 1, 0]), type: 'mat2x2<f32>' },
+                // Arrays of numbers cannot be in a uniform block of WGSL.
+                ...(!isWebGPU && { uWeights: { value: weights, type: 'f32', size: 4 } }),
+            },
+            { ubo: true },
+        );
+        const buffer = new Buffer({
+            // The block starts where PixiJS allows it to: at a multiple of 256 bytes.
+            data: new Float32Array(64 + 8).map((_, i) => colors[i - 60] ?? 0),
+            usage: BufferUsage.UNIFORM | BufferUsage.COPY_DST,
+        });
+        const palette = new BufferResource({ buffer, offset: 256, size: 32 });
+        const storage = new Buffer({ data: weights, usage: BufferUsage.STORAGE | BufferUsage.COPY_DST });
+        const resources = { look, palette, ...(isWebGPU && { weights: storage }) };
+        const named = new Shader({ glProgram, gpuProgram, resources });
+        // The same by number, as in a WGSL shader, and with names for GLSL.
+        const group = new BindGroup({ 0: look, 1: palette, ...(isWebGPU && { 2: storage }) });
+        const groupMap = { 2: { 0: 'look', 1: 'palette', ...(isWebGPU && { 2: 'weights' }) } };
+        const grouped = new Shader({ glProgram, gpuProgram, groups: { 2: group }, groupMap });
+        stage.addChild(at(new Mesh({ geometry, shader: named }), 30, 30));
+        stage.addChild(at(new Mesh({ geometry, shader: grouped }), 200, 30));
+    },
+
+    smooth(stage, PIXI, app) {
+        const { Graphics, Sprite, Container, RenderTexture, AlphaFilter, Mesh, MeshGeometry, Texture, Rectangle, State } = PIXI;
+        const star = () => new Graphics().star(50, 50, 7, 45, 20, 0.1).fill(0xffca3a).circle(50, 50, 12).fill(0x1982c4);
+        [true, false].forEach((antialias, i) => {
+            const target = RenderTexture.create({ width: 100, height: 100, antialias });
+            app.renderer.render({ container: star(), target });
+            stage.addChild(at(new Sprite(target), 10 + i * 110, 10));
+        });
+        ['on', 'inherit', 'off'].forEach((antialias, i) => {
+            const one = at(star(), 10 + i * 110, 110);
+            one.filters = [new AlphaFilter({ alpha: 0.9, antialias }), new AlphaFilter({ antialias })];
+            stage.addChild(one);
+        });
+        const cached = at(new Container(), 340, 110);
+        cached.addChild(star());
+        cached.cacheAsTexture(true);
+        stage.addChild(cached, at(new Sprite(app.renderer.generateTexture(star())), 230, 10));
+        // Meshes that show part of a texture, repeat it, or leave out one side.
+        const part = new Texture({ source: Texture.from(picture()).source, frame: new Rectangle(16, 8, 40, 48) });
+        const tiles = Texture.from(picture(32));
+        tiles.source.style.addressMode = 'repeat';
+        const quad = (size) =>
+            new MeshGeometry({
+                positions: new Float32Array([0, 0, 90, 10, 80, 90, 0, 80]),
+                uvs: new Float32Array([0, 0, size, 0, size, size, 0, size]),
+                indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+            });
+        stage.addChild(at(new Mesh({ geometry: quad(1), texture: part, tint: 0xffe0c0, alpha: 0.8 }), 340, 10));
+        stage.addChild(at(new Mesh({ geometry: quad(3), texture: tiles }), 10, 220));
+        ['front', 'back'].forEach((cullMode, i) => {
+            const state = Object.assign(State.for2d(), { cullMode });
+            stage.addChild(at(new Mesh({ geometry: quad(1), texture: Texture.WHITE, state, tint: 0xff595e }), 120 + i * 100, 220));
+        });
+        const masked = at(new Mesh({ geometry: quad(2), texture: tiles }), 340, 220);
+        const hole = at(new Graphics().circle(45, 45, 30).fill(0xffffff), 340, 220);
+        masked.mask = hole;
+        stage.addChild(masked, hole);
     },
 };

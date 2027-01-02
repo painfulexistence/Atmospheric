@@ -6,6 +6,7 @@
 #include "gfx_factory.hpp"
 #include "globals.hpp"// provides glad on native, GLES3/gl3.h on Emscripten
 #include "shader.hpp"
+#include <algorithm>
 #include <array>
 #include <fmt/format.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -52,6 +53,10 @@ struct BatchRenderer2D::Renderer2DData {
     glm::mat4 passProjection = glm::mat4(1.0f);
     Output passOutput;
     bool isInTexture = false;
+    CanvasTarget target;// while isInTexture
+    bool isScreenDepthReady = false;
+    TextureHandle copyTexture;// holds a copy of the screen while it is turned over
+    glm::ivec2 copySize = glm::ivec2(0);
 
     CanvasShaders shaders;
 };
@@ -75,6 +80,7 @@ static void ApplyBlendMode(BlendMode mode) {
         return;
     }
     glEnable(GL_BLEND);
+    glBlendEquation(mode == BlendMode::Min ? GL_MIN : mode == BlendMode::Max ? GL_MAX : GL_FUNC_ADD);
     switch (mode) {
     case BlendMode::Additive:
         glBlendFunc(GL_SRC_ALPHA, GL_ONE);
@@ -96,6 +102,10 @@ static void ApplyBlendMode(BlendMode mode) {
         break;
     case BlendMode::Erase:
         glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+        break;
+    case BlendMode::Min:
+    case BlendMode::Max:
+        glBlendFunc(GL_ONE, GL_ONE);
         break;
     default:
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -203,6 +213,8 @@ void BatchRenderer2D::Shutdown() {
         glDeleteBuffers(1, &m_Data->quadIbo);
         m_Data->quadIbo = 0;
     }
+    if (m_Data->copySize.x) GfxFactory::ReleaseTexture(m_Data->copyTexture);
+    m_Data->copySize = glm::ivec2(0);
     if (m_Data->whiteTexture) {
         glDeleteTextures(1, &m_Data->whiteTexture);
         m_Data->whiteTexture = 0;
@@ -215,6 +227,7 @@ void BatchRenderer2D::Shutdown() {
 void BatchRenderer2D::BeginBatch(const glm::mat4& viewProj, const Output& output, BlendMode blendMode) {
     m_Data->passProjection = viewProj;
     m_Data->passOutput = output;
+    m_Data->isScreenDepthReady = false;
     m_Data->textureShader = AssetManager::Get().GetShader("canvas");// Or "batch_2d"
     m_Data->textureShader->Activate();
 
@@ -233,6 +246,7 @@ void BatchRenderer2D::BeginBatch(const glm::mat4& viewProj, const Output& output
 void BatchRenderer2D::EndBatch() {
     ResetTarget();
     Flush();
+    glBlendEquation(GL_FUNC_ADD);// the only mode the other passes know
 }
 
 void BatchRenderer2D::StartBatch() {
@@ -736,19 +750,27 @@ void BatchRenderer2D::DrawGeometry(
 }
 
 void BatchRenderer2D::SetTarget(const CanvasTarget& target) {
-    Flush();
+    LeaveTarget();
     m_Data->isInTexture = true;
+    m_Data->target = target;
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         m_Data->closedCommands.emplace_back().target = std::make_shared<CanvasTarget>(target);
         return;
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, GfxFactory::GetFramebuffer(target.textureID));
+    // A texture cannot be drawn on while a shader might read it, even if it does not.
+    for (uint32_t i = 0; i < m_Data->textureSlots.size(); ++i) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, m_Data->whiteTexture);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, GfxFactory::GetDrawFramebuffer(target.textureID));
     glViewport(0, 0, target.size.x, target.size.y);
+    if (m_Data->passOutput.testsDepth) glDisable(GL_DEPTH_TEST);
     if (target.clear) {
         const glm::vec4& c = target.clearColor;
         glClearColor(c.r, c.g, c.b, c.a);
         glClear(GL_COLOR_BUFFER_BIT);
+        GfxFactory::ForgetCanvasDepth(target.textureID);
     }
     // The first row of a texture is the bottom of a framebuffer: turned over, so
     // that a texture drawn into reads the same way as one uploaded.
@@ -760,7 +782,7 @@ void BatchRenderer2D::SetTarget(const CanvasTarget& target) {
 
 void BatchRenderer2D::ResetTarget() {
     if (!m_Data->isInTexture) return;
-    Flush();
+    LeaveTarget();
     m_Data->isInTexture = false;
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         m_Data->closedCommands.emplace_back().target = std::make_shared<CanvasTarget>();
@@ -768,7 +790,112 @@ void BatchRenderer2D::ResetTarget() {
     }
     glBindFramebuffer(GL_FRAMEBUFFER, m_Data->passOutput.framebuffer);
     glViewport(0, 0, m_Data->passOutput.size.x, m_Data->passOutput.size.y);
+    if (m_Data->passOutput.testsDepth) glEnable(GL_DEPTH_TEST);
     m_Data->textureShader->SetUniform("Projection", m_Data->passProjection);
+}
+
+void BatchRenderer2D::LeaveTarget() {
+    Flush();
+    if (m_Data->isInTexture && GfxFactory::GetBackend() == GfxBackend::OpenGL)
+        GfxFactory::ResolveCanvasTexture(m_Data->target.textureID);
+}
+
+void BatchRenderer2D::CopyTarget(const CanvasCopy& copy) {
+    Flush();
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
+        m_Data->closedCommands.emplace_back().copy = std::make_shared<CanvasCopy>(copy);
+        return;
+    }
+
+    const Output& output = m_Data->passOutput;
+    const bool isInTexture = m_Data->isInTexture;
+    const glm::ivec2 whole = isInTexture ? m_Data->target.size : output.size;
+    const glm::ivec2 from = glm::max(copy.origin, glm::ivec2(0));
+    const glm::ivec2 size = glm::min(copy.origin + copy.size, whole) - from;
+    const glm::ivec2 to = from - copy.origin;
+    const bool isEmpty = size.x <= 0 || size.y <= 0 || (!isInTexture && !output.isScreen);
+
+    const GLuint framebuffer = GfxFactory::GetFramebuffer(copy.textureID);
+    if (isEmpty || size != copy.size) {
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    if (!isEmpty && isInTexture) {
+        GfxFactory::ResolveCanvasTexture(m_Data->target.textureID);
+        glBindFramebuffer(GL_FRAMEBUFFER, GfxFactory::GetFramebuffer(m_Data->target.textureID));
+        glBindTexture(GL_TEXTURE_2D, copy.textureID);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, to.x, to.y, from.x, from.y, size.x, size.y);
+    } else if (!isEmpty) {
+        // The screen has its first row at the top and a texture at the bottom, and a
+        // screen with more than one sample cannot be turned over while it is copied.
+        glm::ivec2& room = m_Data->copySize;
+        if (room.x < size.x || room.y < size.y) {
+            if (room.x) GfxFactory::ReleaseTexture(m_Data->copyTexture);
+            room = glm::max(room, size);
+            m_Data->copyTexture = GfxFactory::CreateCanvasTexture(room.x, room.y);
+        }
+        const GLuint upright = GfxFactory::GetFramebuffer(m_Data->copyTexture);
+        const int bottom = whole.y - from.y - size.y;
+        glBindFramebuffer(GL_FRAMEBUFFER, output.framebuffer);
+        if (output.framebuffer == 0) {
+            glBindTexture(GL_TEXTURE_2D, m_Data->copyTexture.id);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, from.x, bottom, size.x, size.y);
+        } else {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, upright);
+            const int right = from.x + size.x;
+            const int top = bottom + size.y;
+            glBlitFramebuffer(from.x, bottom, right, top, 0, 0, size.x, size.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, upright);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+        const glm::ivec2 end = to + size;
+        glBlitFramebuffer(0, 0, size.x, size.y, to.x, end.y, end.x, to.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+    glBindFramebuffer(
+        GL_FRAMEBUFFER, isInTexture ? GfxFactory::GetDrawFramebuffer(m_Data->target.textureID) : output.framebuffer
+    );
+    CheckBatchErrors("CopyTarget");
+}
+
+void BatchRenderer2D::UseDrawState(const CanvasShaderDraw& draw, bool isOn) {
+    const Output& output = m_Data->passOutput;
+    const bool isInTexture = m_Data->isInTexture;
+    if (draw.flags & DRAW_TEST_DEPTH) {
+        const bool testsAnyway = output.testsDepth && !isInTexture;
+        if (isOn) {
+            if (isInTexture) {
+                GfxFactory::UseCanvasDepth(m_Data->target.textureID);
+            } else if (output.isScreen && !m_Data->isScreenDepthReady) {
+                glDepthMask(GL_TRUE);
+                glClear(GL_DEPTH_BUFFER_BIT);
+                m_Data->isScreenDepthReady = true;
+            }
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(draw.flags & DRAW_WRITE_DEPTH ? GL_TRUE : GL_FALSE);
+        } else {
+            if (!testsAnyway) glDisable(GL_DEPTH_TEST);
+            glDepthMask(output.testsDepth ? GL_FALSE : GL_TRUE);
+        }
+    }
+    if (draw.flags & DRAW_CULL_BACK) {
+        // Textures are drawn upside down, which turns triangles round.
+        const bool isClockwise = ((draw.flags & DRAW_CLOCKWISE_FRONT) != 0) != isInTexture;
+        if (isOn)
+            glEnable(GL_CULL_FACE);
+        else
+            glDisable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        glFrontFace(isOn && isClockwise ? GL_CW : GL_CCW);
+    }
+    if (draw.depthBias) {
+        if (isOn)
+            glEnable(GL_POLYGON_OFFSET_FILL);
+        else
+            glDisable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, static_cast<float>(draw.depthBias));
+    }
 }
 
 CanvasShaders& BatchRenderer2D::GetShaders() {
@@ -785,7 +912,9 @@ void BatchRenderer2D::DrawShader(const CanvasShaderDraw& draw) {
         return;
     }
     ApplyBlendMode(m_Data->currentBlendMode);
+    UseDrawState(draw, true);
     m_Data->shaders.Draw(draw);
+    UseDrawState(draw, false);
     m_Data->textureShader->Activate();
 }
 

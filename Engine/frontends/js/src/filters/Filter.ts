@@ -2,7 +2,6 @@ import { Shader, type ShaderFromOptions, type ShaderOptions, programsFrom } from
 import { State } from '../renderer/State.js';
 import type { BlendMode } from '../scene/Container.js';
 import type { Texture } from '../textures/Texture.js';
-import { warnOnce } from '../utils.js';
 import type { FilterSystem, RenderSurface } from './FilterSystem.js';
 
 export interface FilterOptions extends ShaderOptions {
@@ -12,6 +11,7 @@ export interface FilterOptions extends ShaderOptions {
     /** Points added around what is filtered, for filters that spread out. */
     padding?: number;
     antialias?: boolean | 'on' | 'off' | 'inherit';
+    /** Gives the shader what is behind, as `uBackTexture`. */
     blendRequired?: boolean;
     /** Leave out what is off the screen. */
     clipToViewport?: boolean;
@@ -45,7 +45,6 @@ export class Filter extends Shader {
         this.antialias = typeof all.antialias === 'boolean' ? (all.antialias ? 'on' : 'off') : all.antialias;
         this.blendRequired = all.blendRequired;
         this.clipToViewport = all.clipToViewport;
-        if (this.blendRequired) warnOnce('Filters cannot read what is behind them: uBackTexture stays empty.');
     }
 
     get blendMode(): BlendMode {

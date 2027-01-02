@@ -541,7 +541,7 @@ void Renderer::DrawCanvas(const std::function<void(BatchRenderer2D*)>& draw) {
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 #endif
     const auto size = Window::Get()->GetPhysicalSize();
-    batch->BeginBatch(glm::mat4(1.0f), { gl.finalFBO, { size.width, size.height } });
+    batch->BeginBatch(glm::mat4(1.0f), { gl.finalFBO, { size.width, size.height }, true });
     draw(batch);
     batch->SetBlendMode(BlendMode::Alpha);
     batch->EndBatch();
@@ -2812,7 +2812,9 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
 
     renderer.GetBatchRenderer()->BeginBatch(
         viewProj,
-        { static_cast<GLRenderTarget*>(target)->GetNativeFBOID(), { target->GetWidth(), target->GetHeight() } }
+        { .framebuffer = static_cast<GLRenderTarget*>(target)->GetNativeFBOID(),
+          .size = { target->GetWidth(), target->GetHeight() },
+          .testsDepth = true }
     );
     for (auto* drawable : worldDrawables) {
         drawable->Draw(renderer.GetBatchRenderer());
@@ -3164,40 +3166,17 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
 
         if (allCommands.empty()) return;
 
-        WGPUTextureView swapchainView = GfxFactory::GetCurrentSwapchainView();
-        if (!swapchainView) return;// surface not ready (device still initializing)
+        WGPUTexture swapchain = GfxFactory::GetCurrentSwapchainTexture();
+        if (!swapchain) return;// surface not ready (device still initializing)
 
         auto logicalSize = Window::Get()->GetLogicalSize();
         glm::mat4 projection = glm::ortho(0.0f, (float)logicalSize.width, (float)logicalSize.height, 0.0f, -1.0f, 1.0f);
 
         // UIPass runs after PostProcessPass, which has already resolved
-        // sceneRT to the swapchain — record onto the swapchain view directly
-        // (Load, not Clear, so the resolved frame underneath is preserved).
-        auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
-        const GPUCanvasPass::Output output{
-            .open =
-                [&] {
-                    WGPURenderPassColorAttachment ca{};
-                    ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;// required for non-3D attachments
-                    ca.view = swapchainView;
-                    ca.loadOp = WGPULoadOp_Load;
-                    ca.storeOp = WGPUStoreOp_Store;
-                    WGPURenderPassDescriptor rpDesc{};
-                    rpDesc.colorAttachmentCount = 1;
-                    rpDesc.colorAttachments = &ca;
-                    gpuEnc->pass = wgpuCommandEncoderBeginRenderPass(gpuEnc->encoder, &rpDesc);
-                    return true;
-                },
-            .close =
-                [&] {
-                    wgpuRenderPassEncoderEnd(gpuEnc->pass);
-                    wgpuRenderPassEncoderRelease(gpuEnc->pass);
-                    gpuEnc->pass = nullptr;
-                },
-        };
+        // sceneRT to the swapchain — drawn onto that directly, over what is there.
         gpuPass->Render(
             enc,
-            output,
+            { .screen = swapchain, .screenSamples = renderer.screenSamples },
             projection,
             allCommands,
             br->GetShaders(),
@@ -3205,7 +3184,7 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
             /*toSwapchain=*/true,
             renderer.sceneRT ? (uint32_t)renderer.sceneRT->GetNumSamples() : 1u
         );
-        wgpuTextureViewRelease(swapchainView);
+        wgpuTextureRelease(swapchain);
         return;
     }
 #endif
@@ -3231,7 +3210,9 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
     glm::mat4 projection = glm::ortho(0.0f, width, height, 0.0f, -1.0f, 1.0f);
 
     const auto physicalSize = Window::Get()->GetPhysicalSize();
-    batchRenderer->BeginBatch(projection, { renderer.gl.finalFBO, { physicalSize.width, physicalSize.height } });
+    batchRenderer->BeginBatch(
+        projection, { renderer.gl.finalFBO, { physicalSize.width, physicalSize.height }, /*isScreen=*/true }
+    );
 
     for (auto* drawable : CollectUIDrawables(ctx))
         drawable->Draw(batchRenderer);
@@ -3244,6 +3225,16 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
     ctx->RenderBufferedText(batchRenderer);
 
     batchRenderer->EndBatch();
+
+#ifdef __EMSCRIPTEN__
+    // Blend modes may have made holes in what was opaque, and the page would show there.
+    if (renderer.clearColor.a >= 1.0f) {
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
+#endif
 
     // Restore state
     glEnable(GL_DEPTH_TEST);

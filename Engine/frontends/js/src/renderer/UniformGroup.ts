@@ -63,9 +63,12 @@ export class UniformGroup extends EventEmitter {
     // biome-ignore lint/suspicious/noExplicitAny: what a uniform holds is up to its type.
     readonly uniforms: Record<string, any> = {};
     readonly uniformStructures: Record<string, UniformData>;
+    /** GLSL: these are the members of a uniform block, which has the name of this resource. */
+    readonly ubo: boolean;
 
-    constructor(structures: Record<string, UniformData>, _options?: { ubo?: boolean; isStatic?: boolean }) {
+    constructor(structures: Record<string, UniformData>, options: { ubo?: boolean; isStatic?: boolean } = {}) {
         super();
+        this.ubo = options.ubo ?? false;
         this.uniformStructures = structures;
         for (const [name, data] of Object.entries(structures)) {
             const type = TYPES[data.type];
@@ -84,15 +87,17 @@ export class UniformGroup extends EventEmitter {
     /** Not needed: changes are seen without it. */
     update(): void {}
 
-    /** The bytes of a WGSL struct with these members, in this order. */
-    _toBlock(): Uint32Array {
+    /** The bytes of a WGSL struct with these members, in this order, or of a GLSL block (std140). */
+    _toBlock(isStd140 = false): Uint32Array {
         const words: number[] = [];
         for (const [name, { type, size = 1 }] of Object.entries(this.uniformStructures)) {
             const { size: count, rows, align, isInteger } = TYPES[type];
-            while ((words.length * 4) % align) words.push(0);
+            // In a block, every element of an array and every column begins a row of four.
+            const isInRows = isStd140 && (size > 1 || count > rows);
+            while ((words.length * 4) % (isInRows ? 16 : align)) words.push(0);
             const numbers = toNumbers(this.uniforms[name], type);
             // Columns of three, and the elements of an array of them, are padded to four.
-            const step = rows === 3 && (count > 3 || size > 1) ? 4 : rows;
+            const step = isInRows || (rows === 3 && (count > 3 || size > 1)) ? 4 : rows;
             for (let i = 0; i < count * size; i += rows) {
                 for (let k = 0; k < step; k++) words.push(k < rows ? toWord(numbers[i + k] ?? 0, isInteger) : 0);
             }

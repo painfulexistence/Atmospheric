@@ -6,8 +6,10 @@ import { Matrix } from '../maths/Matrix.js';
 import { ObservablePoint, Point, type PointData } from '../maths/Point.js';
 import type { Rectangle } from '../maths/shapes.js';
 import type { Filter } from '../filters/Filter.js';
+import { isShaderBlendMode } from '../filters/BlendModeFilter.js';
 import { MaskFilter } from '../filters/MaskFilter.js';
 import type { DisplayList } from '../renderer/DisplayList.js';
+import { State } from '../renderer/State.js';
 import { RenderTexture } from '../textures/RenderTexture.js';
 import type { ScaleMode } from '../textures/TextureStyle.js';
 import { uid } from '../utils.js';
@@ -731,7 +733,13 @@ export class Container<C extends Container = any> extends EventEmitter<Container
     }
 
     private drawBranch(list: DisplayList, world: Matrix, tint: number, alpha: number, blend: BlendMode): void {
-        this.drawSelf(list, world, tint, alpha, blend);
+        if (isShaderBlendMode(blend)) {
+            const own = new Bounds();
+            this.addOwnBounds(own, world);
+            list.renderer.filter._blend(list, blend, own, () => this.drawSelf(list, world, tint, alpha, 'normal'));
+        } else {
+            this.drawSelf(list, world, tint, alpha, blend);
+        }
         if (!this.children.length) return;
         if (this.sortableChildren) this.sortChildren();
         for (const child of this.children) child._render(list, world, tint, alpha, blend);
@@ -765,9 +773,15 @@ export class Container<C extends Container = any> extends EventEmitter<Container
                 list.pushMask(mask, maskWorld, this._maskInverse);
             }
         }
-        const isFiltered = this._filters.length > 0 && effects._push(list, this, world, this._filters);
-        this.drawBranch(list, world, tint, alpha, blend);
-        if (isFiltered) effects._pop();
+        if (this._filters.length > 0 && effects._push(list, this, world, this._filters)) {
+            this.drawBranch(list, world, tint, alpha, blend);
+            effects._pop();
+        } else if (list.masks && State._usesDepth && meetsInDepth(this)) {
+            // Under a mask each shader is drawn apart, and these have to meet: take them all there.
+            list.wholeApart('normal', () => this.drawBranch(list, world, tint, alpha, blend));
+        } else {
+            this.drawBranch(list, world, tint, alpha, blend);
+        }
         if (isPicture) effects._pop();
         else if (mask) list.popMask();
     }
@@ -776,18 +790,26 @@ export class Container<C extends Container = any> extends EventEmitter<Container
         const cache = this._cache!;
         const { bounds } = cache;
         if (!cache.picture) {
-            const { resolution = list.target.root.scale, scaleMode } = cache.options;
+            const { resolution = list.target.root.scale, scaleMode, antialias = list.renderer.antialias } = cache.options;
             this.getLocalBounds(bounds);
             bounds.set(Math.floor(bounds.minX), Math.floor(bounds.minY), Math.ceil(bounds.maxX), Math.ceil(bounds.maxY));
             if (!bounds.isPositive) return;
             const { width, height } = bounds;
-            cache.picture = RenderTexture.create({ width, height, resolution, scaleMode });
+            cache.picture = RenderTexture.create({ width, height, resolution, scaleMode, antialias });
             list.drawInto(cache.picture, bounds.minX, bounds.minY, [0, 0, 0, 0], (own) =>
                 this.drawWithEffects(list, own, 0xffffff, 1, 'normal'),
             );
         }
         const { source, uvs } = cache.picture;
-        list.quad(source, world, bounds.minX, bounds.minY, bounds.maxX, bounds.maxY, uvs, tint, alpha, blend);
+        const { minX, minY, maxX, maxY } = bounds;
+        const draw = (mode: BlendMode): void => list.quad(source, world, minX, minY, maxX, maxY, uvs, tint, alpha, mode);
+        if (!isShaderBlendMode(blend)) {
+            draw(blend);
+            return;
+        }
+        const area = new Bounds();
+        area.addBounds(bounds, world);
+        list.renderer.filter._blend(list, blend, area, () => draw('normal'));
     }
 
     /** As a mask, this shows as much as its picture is bright, and not just where it is. */
@@ -811,6 +833,14 @@ export class Container<C extends Container = any> extends EventEmitter<Container
         const all = typeof options === 'boolean' ? options : options?.children;
         if (all) for (const child of children) child.destroy(options);
     }
+}
+
+/** Whether anything in the branch is tested for depth. */
+function meetsInDepth(container: Container): boolean {
+    if ((container as { state?: unknown }).state instanceof State) {
+        if ((container as unknown as { state: State }).state.depthTest) return true;
+    }
+    return container.children.some((child) => child.visible && meetsInDepth(child));
 }
 
 /** Assigns what was given, in an order where sizes come after what they depend on. */

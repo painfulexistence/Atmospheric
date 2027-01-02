@@ -67,6 +67,11 @@ export class TextureStyle extends EventEmitter {
         this.addressModeV = value;
     }
 
+    /** Whether past its edges a texture goes on as it ended. */
+    get _staysInside(): boolean {
+        return this.addressModeU === 'clamp-to-edge' && this.addressModeV === 'clamp-to-edge';
+    }
+
     /** CanvasSampling in canvas_shader.hpp. */
     get _sampling(): number {
         let bits = this._scaleMode === 'nearest' ? 1 : 0;

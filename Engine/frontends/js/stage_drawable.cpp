@@ -199,11 +199,24 @@ void StageDrawable::Draw(BatchRenderer2D* renderer) {
             }
             break;
         }
+        case Op::Copy: {
+            Flush(renderer);
+            CanvasCopy copy;
+            copy.textureID = *word++;
+            copy.origin.x = static_cast<int>(*word++);
+            copy.origin.y = static_cast<int>(*word++);
+            copy.size.x = static_cast<int>(*word++);
+            copy.size.y = static_cast<int>(*word++);
+            renderer->CopyTarget(copy);
+            break;
+        }
         case Op::Shader: {
             Flush(renderer);
             CanvasShaderDraw& draw = _shaderDraw;
             draw.shader = *word++;
             renderer->SetBlendMode(static_cast<BlendMode>(*word++));
+            draw.flags = *word++;
+            draw.depthBias = static_cast<int32_t>(*word++);
             draw.topology = static_cast<PrimitiveTopology>(*word++);
             draw.indexBuffer = *word++;
             draw.wideIndices = *word++ != 0;

@@ -304,6 +304,89 @@ for (const { backend, isolated, build } of setups) {
             await clear();
         });
 
+        it('blends with what the 3D world has behind the stage', async () => {
+            await page.evaluate(() => app.render());
+            const before = await pixel(20, 20);
+            await page.evaluate(() => {
+                const square = new PIXI.Graphics().rect(0, 0, 40, 40).fill(0xffffff);
+                square.blendMode = 'difference';
+                app.stage.addChild(square);
+                app.render();
+            });
+            const after = await pixel(20, 20);
+            after.forEach((value, i) => expect(Math.abs(value - (255 - before[i]!))).toBeLessThanOrEqual(2));
+            await clear();
+        });
+
+        it('sorts meshes by depth anew in every frame, on the canvas and in textures', async () => {
+            const draw = (near: string): Promise<void> =>
+                page.evaluate((first) => {
+                    app.stage.removeChildren();
+                    // Values from a uniform block in GLSL, and from a storage buffer in WGSL.
+                    const vertex = `#version 300 es
+                        in vec2 aPosition; uniform mat3 uProjectionMatrix; uniform mat3 uTransformMatrix;
+                        layout(std140) uniform look { vec4 uColor4; float uDepth; };
+                        void main() {
+                            gl_Position = vec4((uProjectionMatrix * uTransformMatrix * vec3(aPosition, 1.0)).xy, uDepth, 1.0);
+                        }`;
+                    const fragment = `#version 300 es
+                        precision highp float; out vec4 finalColor;
+                        layout(std140) uniform look { vec4 uColor4; float uDepth; };
+                        void main() { finalColor = uColor4; }`;
+                    const source = `
+                        struct Global { uProjectionMatrix: mat3x3<f32>, rest: array<vec4<f32>, 5> }
+                        @group(0) @binding(0) var<uniform> globalUniforms: Global;
+                        @group(1) @binding(0) var<uniform> localUniforms: mat3x3<f32>;
+                        @group(2) @binding(0) var<storage, read> look: array<f32>;
+                        @vertex fn v(@location(0) aPosition: vec2f) -> @builtin(position) vec4f {
+                            let at = globalUniforms.uProjectionMatrix * localUniforms * vec3(aPosition, 1.0);
+                            return vec4(at.xy, look[4], 1.0);
+                        }
+                        @fragment fn f() -> @location(0) vec4f { return vec4(look[0], look[1], look[2], look[3]); }`;
+                    const square = (color: number[], depth: number): Atmos.Mesh => {
+                        const look = new PIXI.Buffer({
+                            data: new Float32Array(8),
+                            usage: PIXI.BufferUsage.UNIFORM | PIXI.BufferUsage.STORAGE | PIXI.BufferUsage.COPY_DST,
+                        });
+                        const shader = PIXI.Shader.from({
+                            gl: { vertex, fragment },
+                            gpu: { vertex: { source, entryPoint: 'v' }, fragment: { source, entryPoint: 'f' } },
+                            resources: { look },
+                        });
+                        // After it was made: what a buffer holds is followed.
+                        (look.data as Float32Array).set([...color, 1, depth]);
+                        look.update();
+                        const positions = new Float32Array([0, 0, 40, 0, 40, 40, 0, 40]);
+                        const mesh = new PIXI.Mesh({ geometry: new PIXI.MeshGeometry({ positions }), shader });
+                        mesh.state.depthTest = mesh.state.depthMask = true;
+                        return mesh;
+                    };
+                    const pair = (): Atmos.Container => {
+                        const group = new PIXI.Container();
+                        group.addChild(square([1, 0, 0], first === 'red' ? 0.2 : 0.8), square([0, 1, 0], 0.5));
+                        return group;
+                    };
+                    const masked = pair();
+                    const mask = new PIXI.Graphics().rect(60, 0, 20, 40).fill(0xffffff);
+                    masked.x = 60;
+                    masked.mask = mask;
+                    const own = window as never as { target?: Atmos.RenderTexture };
+                    own.target ??= PIXI.RenderTexture.create({ width: 40, height: 40, antialias: true });
+                    app.renderer.render({ container: pair(), target: own.target });
+                    const shown = new PIXI.Sprite(own.target);
+                    shown.x = 120;
+                    app.stage.addChild(pair(), masked, mask, shown);
+                    app.render();
+                }, near);
+            for (const [near, color] of [['red', [255, 0, 0]], ['green', [0, 255, 0]], ['red', [255, 0, 0]]] as const) {
+                await draw(near);
+                const colors = [await pixel(20, 20), await pixel(70, 20), await pixel(140, 20)];
+                expect(colors, `${near} is nearer`).toEqual([color, color, color]);
+            }
+            expect(await pixel(90, 20)).not.toEqual([255, 0, 0]);
+            await clear();
+        });
+
         it('follows changes to buffers and textures a shader uses', async () => {
             await page.evaluate(() => {
                 const vertex = `in vec2 aPosition; uniform mat3 uProjectionMatrix; uniform mat3 uTransformMatrix;

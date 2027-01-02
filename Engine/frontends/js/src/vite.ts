@@ -11,6 +11,7 @@ export interface AtmosphericPluginOptions {
 
 const engineFolder = fileURLToPath(new URL('../engine', import.meta.url));
 const entry = fileURLToPath(new URL('./index.js', import.meta.url));
+const blendModes = fileURLToPath(new URL('./advanced-blend-modes/index.js', import.meta.url));
 // In engine/load.ts, whichever quotes other plugins have left it with.
 const packageAddress = /new URL\((["'`])\.\.\/\.\.\/engine\/\1, here\)/;
 const types: Record<string, string> = { '.js': 'text/javascript', '.wasm': 'application/wasm' };
@@ -53,7 +54,12 @@ export function atmospheric({ aliasPixi = false, path = 'atmospheric' }: Atmosph
         enforce: 'pre' as const,
         config: () => ({
             resolve: {
-                alias: aliasPixi ? [{ find: /^pixi\.js$/, replacement: entry }] : [],
+                alias: aliasPixi
+                    ? [
+                          { find: /^pixi\.js$/, replacement: entry },
+                          { find: /^pixi\.js\/advanced-blend-modes$/, replacement: blendModes },
+                      ]
+                    : [],
             },
             optimizeDeps: { exclude: ['@atmospheric/js'] },
             server: { headers },

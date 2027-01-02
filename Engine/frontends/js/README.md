@@ -92,6 +92,16 @@ const crate = world.createMaterial({ map: picture }); // on the stage or in the 
 `BlurFilter`, `ColorMatrixFilter`, `DisplacementFilter`, `NoiseFilter` and `AlphaFilter` are included. They run over the
 stage; effects over the world are `world.setPostProcess`.
 
+- **What is behind**: a filter with `blendRequired: true` gets it as `uBackTexture`, the 3D world included.
+- **Blend modes**: all of PixiJS's, from `add` to `vivid-light`. Those of `pixi.js/advanced-blend-modes` need no import
+  here, and no `useBackBuffer`. Each view that uses one copies what is behind it, so blend a container as a whole with a
+  `BlendModeFilter` when it has many.
+- **Values in buffers**: uniform blocks in GLSL (`new UniformGroup(…, { ubo: true })`, `Buffer`, `BufferResource`),
+  storage buffers that are read in WGSL, and `BindGroup`s.
+- **Depth**: `mesh.state` has `depthTest`, `depthMask`, `culling`, `cullMode`, `clockwiseFrontFace` and `polygonOffset`,
+  on the canvas, in filters and in textures. The stage has a depth of its own, apart from the world's.
+- **Smooth edges**: `antialias` of a filter and of a `RenderTexture`, four samples for each pixel.
+
 ## What PixiJS does not have
 
 | | |
@@ -108,16 +118,10 @@ The world is y up, in metres; the camera looks along −z; angles are in radians
 
 These warn in the console once, throw an error that says so, or are not exported at all:
 
-- **What lies behind a filter** (`blendRequired`, `uBackTexture`), and the blend modes made with it: there are
-  `normal`, `add`, `multiply`, `screen`, `erase` and `none`.
-- **Uniform blocks in GLSL and storage buffers in WGSL.** Uniforms on their own, arrays of them, textures and WGSL's
-  uniform blocks all work.
-- **Depth and culling** in a `State`, and `BindGroup`s (`groups`): give a shader `resources`.
-- **Smooth edges in textures that are drawn into**: `antialias` of filters and of `RenderTexture` changes nothing. A
-  higher `resolution` does.
-- **`addressMode`** on a sprite's texture. Shaders follow it.
 - **Styles for tags** in a text.
-- **`antialias` with WebGPU**: the edges of shapes on the stage stay hard.
+- **Storage that a shader writes to**, and compute shaders.
+- **Depth across a mask**: what a mask cuts is drawn apart, so meshes sort by depth among themselves under one mask,
+  and not with meshes outside it.
 
 One page can run one application per loaded module; `destroy` it before you start the next.
 

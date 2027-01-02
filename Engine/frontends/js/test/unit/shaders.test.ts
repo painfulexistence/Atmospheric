@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+    BindGroup,
     BlurFilter,
     Buffer,
+    BufferResource,
     BufferUsage,
     ColorMatrixFilter,
     Filter,
@@ -11,6 +13,7 @@ import {
     Matrix,
     RenderTexture,
     Shader,
+    State,
     TexturePool,
     UniformGroup,
 } from '../../src/index.js';
@@ -42,6 +45,36 @@ describe('uniforms', () => {
         );
     });
 
+    it('lie in a block where GLSL looks for them', () => {
+        const group = new UniformGroup(
+            {
+                uA: { value: 1, type: 'f32' },
+                uB: { value: [2, 3], type: 'vec2<f32>' },
+                uC: { value: [4, 5, 6], type: 'vec3<f32>' },
+                uD: { value: 7, type: 'f32' },
+                uE: { value: 8, type: 'f32' },
+                uF: { value: new Float32Array([1, 2, 3, 4]), type: 'mat2x2<f32>' },
+                uG: { value: new Float32Array([5, 6]), type: 'f32', size: 2 },
+                uH: { value: 9, type: 'f32' },
+            },
+            { ubo: true },
+        );
+        expect(group.ubo).toBe(true);
+        expect(floats(group._toBlock(true))).toEqual(
+            // biome-ignore format: sixteen bytes on each line.
+            [
+                1, 0, 2, 3,
+                4, 5, 6, 7,
+                8, 0, 0, 0,
+                1, 2, 0, 0,
+                3, 4, 0, 0,
+                5, 0, 0, 0,
+                6, 0, 0, 0,
+                9, 0, 0, 0,
+            ],
+        );
+    });
+
     it('are whole numbers when they say so', () => {
         const group = new UniformGroup({ uCount: { value: -3, type: 'i32' }, uMany: { value: 4, type: 'u32' } });
         expect([...new Int32Array(group._toBlock().slice().buffer)].slice(0, 2)).toEqual([-3, 4]);
@@ -61,6 +94,8 @@ describe('programs', () => {
             struct In { @location(0) aPosition: vec2<f32>, @builtin(vertex_index) i: u32, @location(1) aCount: vec2u }
             @group(0) @binding(0) var<uniform> globalUniforms: Globals;
             @group(1) @binding(2) var uSampler: sampler;
+            @group(1) @binding(3) var<storage, read> many: array<vec4<f32>>;
+            @group(1) @binding(4) var<storage> more: array<f32>;
             @group(1) @binding(1)
             var uTexture: texture_2d<f32>;
             @vertex fn other(@location(5) aWrong: f32) -> @builtin(position) vec4f { return vec4f(); }
@@ -70,6 +105,8 @@ describe('programs', () => {
         expect(program.bindings).toMatchObject([
             { group: 0, binding: 0, name: 'globalUniforms', kind: 'uniform' },
             { group: 1, binding: 2, name: 'uSampler', kind: 'sampler' },
+            { group: 1, binding: 3, name: 'many', kind: 'storage' },
+            { group: 1, binding: 4, name: 'more', kind: 'storage' },
             { group: 1, binding: 1, name: 'uTexture', kind: 'texture' },
         ]);
         expect(program.inputs).toEqual({
@@ -82,6 +119,44 @@ describe('programs', () => {
             fragment: 'void main() {}',
         });
         expect(Object.values(gl.inputs).map(({ format }) => format)).toEqual(['float32x2', 'float32x3', 'sint32']);
+    });
+});
+
+describe('shaders', () => {
+    const buffer = new Buffer({ data: new Float32Array(8), usage: BufferUsage.STORAGE });
+    const look = new UniformGroup({ uA: { value: 1, type: 'f32' } });
+
+    it('take resources in groups, by number or by name', () => {
+        const source = `@group(2) @binding(0) var<uniform> look: Look;
+            @group(2) @binding(1) var<storage, read> many: array<f32>;`;
+        const gpuProgram = GpuProgram.from({ vertex: { source }, fragment: { source } });
+        for (const group of [new BindGroup({ 0: look, 1: buffer }), new BindGroup({ look, many: buffer })]) {
+            const { resources } = new Shader({ gpuProgram, groups: { 2: group } });
+            expect(Object.keys(resources)).toEqual(['look', 'many']);
+            expect(resources.many).toBe(buffer);
+            const part = new BufferResource({ buffer, offset: 16 });
+            expect(part.size).toBe(16);
+            group.setResource(part, 1);
+            expect(resources.many).toBe(part);
+            resources.many = buffer;
+            expect(group.getResource(1)).toBe(buffer);
+        }
+        const named = new Shader({ groups: { 1: new BindGroup({ 0: look }) }, groupMap: { 1: { 0: 'mine' } } });
+        expect(named.resources.mine).toBe(look);
+    });
+
+    it('tell the engine about depth and sides', () => {
+        const state = State.for2d();
+        expect([state._isPlain, state._flags]).toEqual([true, 0]);
+        state.depthTest = true;
+        expect(state._flags).toBe(1);
+        state.depthMask = true;
+        state.cullMode = 'front';
+        expect([state._isPlain, state._flags]).toEqual([false, 1 | 2 | 4 | 8]);
+        state.clockwiseFrontFace = false;
+        expect(state.cullMode).toBe('back');
+        state.cullMode = 'none';
+        expect([state.culling, new State().depthMask]).toEqual([false, true]);
     });
 });
 

@@ -26,6 +26,8 @@ void CanvasShaders::Shutdown() {
     for (auto& [sampling, sampler] : _samplers)
         glDeleteSamplers(1, &sampler);
     _samplers.clear();
+    if (!_blocks.empty()) glDeleteBuffers(static_cast<GLsizei>(_blocks.size()), _blocks.data());
+    _blocks.clear();
     if (_vertexArray) glDeleteVertexArrays(1, &_vertexArray);
     _vertexArray = 0;
     _fallbackTexture = 0;// goes with the other textures
@@ -79,6 +81,9 @@ bool CanvasShaders::CheckValues(const Shader& shader, const CanvasShaderDraw& dr
             break;
         case CanvasShaderSlot::Kind::Sampler:
             needed += 1;
+            break;
+        case CanvasShaderSlot::Kind::Storage:
+            needed += 3;
             break;
         }
     }
@@ -315,6 +320,9 @@ uint32_t CanvasShaders::CreateShader(const CanvasShaderProps& props) {
                 case CanvasShaderSlot::Kind::Sampler:
                     entry.sampler.type = WGPUSamplerBindingType_Filtering;
                     break;
+                case CanvasShaderSlot::Kind::Storage:
+                    entry.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+                    break;
                 default:
                     entry.buffer.type = WGPUBufferBindingType_Uniform;
                     break;
@@ -391,6 +399,18 @@ uint32_t CanvasShaders::CreateShader(const CanvasShaderProps& props) {
             shader.slots.push_back(std::move(one));
         }
     }
+    glGetProgramiv(shader.program, GL_ACTIVE_UNIFORM_BLOCKS, &count);
+    for (GLuint i = 0; i < static_cast<GLuint>(count); ++i) {
+        GLint bytes = 0;
+        glGetActiveUniformBlockName(shader.program, i, static_cast<GLsizei>(name.size()), nullptr, name.data());
+        glGetActiveUniformBlockiv(shader.program, i, GL_UNIFORM_BLOCK_DATA_SIZE, &bytes);
+        glUniformBlockBinding(shader.program, i, i);
+        CanvasShaderSlot& slot = shader.slots.emplace_back();
+        slot.kind = CanvasShaderSlot::Kind::Block;
+        slot.name = name.data();
+        slot.count = static_cast<uint32_t>(bytes);
+        shader.locations.push_back(static_cast<GLint>(i));
+    }
     glGetProgramiv(shader.program, GL_ACTIVE_ATTRIBUTES, &count);
     for (GLuint i = 0; i < static_cast<GLuint>(count); ++i) {
         GLint length = 0;
@@ -443,7 +463,9 @@ void CanvasShaders::UpdateBuffer(uint32_t id, const void* data, size_t bytes) {
             if (buffer.buffer) wgpuBufferRelease(buffer.buffer);
             WGPUBufferDescriptor desc{};
             desc.size = std::max<size_t>(whole, 4);
-            desc.usage = WGPUBufferUsage_CopyDst | (buffer.forIndices ? WGPUBufferUsage_Index : WGPUBufferUsage_Vertex);
+            desc.usage =
+                WGPUBufferUsage_CopyDst
+                | (buffer.forIndices ? WGPUBufferUsage_Index : WGPUBufferUsage_Vertex | WGPUBufferUsage_Storage);
             buffer.buffer = wgpuDeviceCreateBuffer(GfxFactory::GetWebGPUDevice(), &desc);
             buffer.bytes = desc.size;
         }
@@ -513,6 +535,23 @@ void CanvasShaders::Draw(const CanvasShaderDraw& draw) {
         if (slot.kind == CanvasShaderSlot::Kind::Value) {
             SetValue(shader.locations[i], slot, words);
             words += static_cast<size_t>(ComponentsOf(slot.type)) * slot.count;
+            continue;
+        }
+        if (slot.kind == CanvasShaderSlot::Kind::Block) {
+            const auto point = static_cast<GLuint>(shader.locations[i]);
+            const uint32_t bytes = *words++;
+            if (_blocks.size() <= point) _blocks.resize(point + 1);
+            if (!_blocks[point]) glGenBuffers(1, &_blocks[point]);
+            glBindBufferBase(GL_UNIFORM_BUFFER, point, _blocks[point]);
+            // As large as the shader takes it to be, or nothing is drawn.
+            if (bytes >= slot.count) {
+                glBufferData(GL_UNIFORM_BUFFER, bytes, words, GL_STREAM_DRAW);
+            } else {
+                std::vector<uint32_t> whole((slot.count + 3) / 4);
+                std::memcpy(whole.data(), words, bytes);
+                glBufferData(GL_UNIFORM_BUFFER, slot.count, whole.data(), GL_STREAM_DRAW);
+            }
+            words += (static_cast<size_t>(bytes) + 3) / 4;
             continue;
         }
         const uint32_t texture = *words++;
@@ -612,7 +651,7 @@ uint32_t CanvasShaders::StageBlocks(const CanvasShaderDraw& draw, std::vector<ui
     const uint32_t* words = draw.values.data();
     for (const CanvasShaderSlot& slot : it->second.slots) {
         if (slot.kind != CanvasShaderSlot::Kind::Block) {
-            ++words;
+            words += slot.kind == CanvasShaderSlot::Kind::Storage ? 3 : 1;
             continue;
         }
         const uint32_t bytes = *words++;
@@ -651,14 +690,16 @@ WGPURenderPipeline CanvasShaders::GetPipeline(
     BlendMode blendMode
 ) {
     std::string key = fmt::format(
-        "{} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {}",
         static_cast<int>(format.color),
         format.samples,
         format.hasDepth,
         static_cast<int>(format.depthCompare),
         static_cast<int>(draw.topology),
         draw.wideIndices,
-        static_cast<int>(blendMode)
+        static_cast<int>(blendMode),
+        draw.flags,
+        draw.depthBias
     );
     for (const Stream& stream : streams) {
         key += fmt::format("|{} {}", stream.stride, stream.perInstance);
@@ -689,8 +730,16 @@ WGPURenderPipeline CanvasShaders::GetPipeline(
     fragment.targets = &color;
     WGPUDepthStencilState depth{};
     depth.format = WGPUTextureFormat_Depth32Float;
-    depth.depthWriteEnabled = WGPUOptionalBool_False;
-    depth.depthCompare = format.depthCompare;
+    const bool testsDepth = draw.flags & DRAW_TEST_DEPTH;
+    depth.depthWriteEnabled =
+        testsDepth && draw.flags & DRAW_WRITE_DEPTH ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+    depth.depthCompare = testsDepth ? WGPUCompareFunction_Less : format.depthCompare;
+    const bool isFilled =
+        draw.topology == PrimitiveTopology::Triangles || draw.topology == PrimitiveTopology::TriangleStrip;
+    if (draw.depthBias && isFilled) {
+        depth.depthBias = draw.depthBias;
+        depth.depthBiasSlopeScale = 1.0f;
+    }
     depth.stencilFront.compare = WGPUCompareFunction_Always;
     depth.stencilBack.compare = WGPUCompareFunction_Always;
     depth.stencilReadMask = 0xFFFFFFFFu;
@@ -709,8 +758,8 @@ WGPURenderPipeline CanvasShaders::GetPipeline(
         && (draw.topology == PrimitiveTopology::TriangleStrip || draw.topology == PrimitiveTopology::LineStrip)) {
         desc.primitive.stripIndexFormat = draw.wideIndices ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16;
     }
-    desc.primitive.frontFace = WGPUFrontFace_CCW;
-    desc.primitive.cullMode = WGPUCullMode_None;
+    desc.primitive.frontFace = draw.flags & DRAW_CLOCKWISE_FRONT ? WGPUFrontFace_CW : WGPUFrontFace_CCW;
+    desc.primitive.cullMode = draw.flags & DRAW_CULL_BACK ? WGPUCullMode_Back : WGPUCullMode_None;
     desc.multisample.count = format.samples;
     desc.multisample.mask = 0xFFFFFFFFu;
     WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(GfxFactory::GetWebGPUDevice(), &desc);
@@ -776,6 +825,14 @@ void CanvasShaders::Record(
         case CanvasShaderSlot::Kind::Sampler:
             group.sampler(slot.binding, GetGpuSampler(word));
             break;
+        case CanvasShaderSlot::Kind::Storage: {
+            auto buffer = _buffers.find(word);
+            const uint32_t offset = *words++;
+            const uint32_t bytes = *words++;
+            if (buffer == _buffers.end() || !buffer->second.buffer) return;
+            group.buffer(slot.binding, buffer->second.buffer, bytes, offset);
+            break;
+        }
         default:
             group.buffer(slot.binding, uniforms, std::max<uint32_t>((word + 15) / 16 * 16, 16), block);
             block += std::max((word + BLOCK_ALIGNMENT - 1) / BLOCK_ALIGNMENT, 1u) * BLOCK_ALIGNMENT;

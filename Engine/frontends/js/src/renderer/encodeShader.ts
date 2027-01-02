@@ -1,10 +1,11 @@
 import { TextureSource } from '../textures/TextureSource.js';
 import { TextureStyle } from '../textures/TextureStyle.js';
 import { warnOnce } from '../utils.js';
-import { Buffer } from './Buffer.js';
+import { Buffer, BufferResource } from './Buffer.js';
 import { type Attribute, type Geometry, formatId } from './Geometry.js';
 import type { Renderer } from './Renderer.js';
 import type { Shader } from './Shader.js';
+import type { State } from './State.js';
 import { UniformGroup, toWord } from './UniformGroup.js';
 import type { GpuBinding } from './programs.js';
 
@@ -16,6 +17,7 @@ const VALUE = 0;
 const BLOCK = 1;
 const TEXTURE = 2;
 const SAMPLER = 3;
+const STORAGE = 4;
 
 /** What a shader needs, in the order the engine wants it in. */
 export interface CompiledShader {
@@ -27,10 +29,10 @@ export interface CompiledShader {
     inputs: Record<string, { location: number }>;
 }
 
-/** What a shader is given besides its own resources: where to draw, and with which picture. */
+/** What a shader is given besides its own resources: where to draw, and with which pictures. */
 export interface Given {
     uniforms: UniformGroup[];
-    texture?: TextureSource;
+    textures?: Record<string, TextureSource | undefined>;
     /** WebGPU: what belongs at this place, when it is not one of the shader's own resources. */
     find(binding: GpuBinding): unknown;
 }
@@ -38,7 +40,7 @@ export interface Given {
 const WORDS = [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 4, 9, 16];
 const isIntegerType = (type: number): boolean => type >= 4 && type < 12;
 
-const KINDS = { uniform: BLOCK, texture: TEXTURE, sampler: SAMPLER };
+const KINDS = { uniform: BLOCK, texture: TEXTURE, sampler: SAMPLER, storage: STORAGE };
 
 export function compileShader(renderer: Renderer, shader: Shader): CompiledShader | null {
     const { engine } = renderer;
@@ -66,7 +68,16 @@ const sourceOf = (value: unknown): TextureSource | undefined => {
 const styleOf = (value: unknown): TextureStyle | undefined =>
     value instanceof TextureStyle ? value : sourceOf(value)?.style;
 
-function encodeUniforms(renderer: Renderer, shader: Shader, compiled: CompiledShader, given: Given): number[] {
+/** A uniform block as the GPU wants it, or undefined when `value` is none. */
+function blockOf(value: unknown, isStd140: boolean): Uint32Array | undefined {
+    if (value instanceof UniformGroup) return value._toBlock(isStd140);
+    const buffer = value instanceof BufferResource ? value.buffer : value;
+    if (!(buffer instanceof Buffer)) return undefined;
+    const { offset, size } = value instanceof BufferResource ? value : { offset: 0, size: buffer.data.byteLength };
+    return new Uint32Array(buffer.data.buffer, buffer.data.byteOffset + offset, size >> 2);
+}
+
+function encodeUniforms(renderer: Renderer, shader: Shader, compiled: CompiledShader, given: Given): number[] | null {
     const out: number[] = [];
     const groups = [...given.uniforms];
     for (const value of Object.values(shader.resources)) if (value instanceof UniformGroup) groups.push(value);
@@ -78,7 +89,17 @@ function encodeUniforms(renderer: Renderer, shader: Shader, compiled: CompiledSh
             for (let i = 0; i < length; i++) out.push(toWord(numbers[i] ?? 0, isIntegerType(type)));
             continue;
         }
-        const source = (name === 'uTexture' && given.texture) || sourceOf(shader.resources[name]);
+        if (kind === BLOCK) {
+            const block = blockOf(shader.resources[name], true);
+            if (!block) {
+                warnOnce(`A shader was not drawn: it has nothing for the uniform block "${name}".`);
+                return null;
+            }
+            out.push(block.byteLength);
+            for (const word of block) out.push(word);
+            continue;
+        }
+        const source = given.textures?.[name] ?? sourceOf(shader.resources[name]);
         if (!source) warnOnce(`A shader has no texture for "${name}".`);
         out.push((source && renderer._textureId(source)) ?? 0, source?.style._sampling ?? 0);
     }
@@ -95,14 +116,17 @@ function encodeBindings(renderer: Renderer, shader: Shader, compiled: CompiledSh
             const source = sourceOf(value);
             if (!source) warnOnce(`A shader has no texture for "${binding.name}".`);
             out.push((source && renderer._textureId(source)) ?? 0);
+        } else if (binding.kind === 'storage') {
+            const buffer = value instanceof BufferResource ? value.buffer : value;
+            if (!(buffer instanceof Buffer)) {
+                warnOnce(`A shader was not drawn: it has no buffer for "${binding.name}".`);
+                return null;
+            }
+            const part = value instanceof BufferResource ? value : { offset: 0, size: buffer.data.byteLength };
+            out.push(renderer._bufferId(buffer, false), part.offset, part.size);
         } else {
-            let block: Uint32Array;
-            if (value instanceof UniformGroup) {
-                block = value._toBlock();
-            } else if (value instanceof Buffer) {
-                const { buffer, byteOffset, byteLength } = value.data;
-                block = new Uint32Array(buffer, byteOffset, byteLength >> 2);
-            } else {
+            const block = blockOf(value, false);
+            if (!block) {
                 warnOnce(`A shader was not drawn: it has no uniforms for "${binding.name}".`);
                 return null;
             }
@@ -146,6 +170,7 @@ export function encodeShader(
     geometry: Geometry,
     blend: number,
     given: Given,
+    state?: State,
 ): number[] | null {
     const compiled = renderer._compiled(shader);
     if (!compiled) return null;
@@ -161,6 +186,8 @@ export function encodeShader(
     return [
         compiled.id,
         blend,
+        state?._flags ?? 0,
+        state?._depthBias ?? 0,
         Math.max(0, TOPOLOGIES.indexOf(geometry.topology)),
         index ? renderer._bufferId(index, true) : 0,
         index && index.data.BYTES_PER_ELEMENT === 2 ? 0 : 1,

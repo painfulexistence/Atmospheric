@@ -24,15 +24,23 @@ export class TexturePoolClass {
 
     getOptimalTexture(options: PooledTextureOptions): Texture;
     getOptimalTexture(width: number, height: number, resolution?: number, antialias?: boolean): Texture;
-    getOptimalTexture(first: PooledTextureOptions | number, second = 1, third = 1): Texture {
-        const options = typeof first === 'object' ? first : { width: first, height: second, resolution: third };
-        const { width, height, resolution = 1, scaleMode = 'linear' } = options as PooledTextureOptions;
+    getOptimalTexture(first: PooledTextureOptions | number, second = 1, third = 1, fourth = false): Texture {
+        const options: PooledTextureOptions =
+            typeof first === 'object' ? first : { width: first, height: second, resolution: third, antialias: fourth };
+        const { width, height, resolution = 1 } = options;
         const pixelWidth = powerOfTwo(Math.ceil(width * resolution - 1e-6));
         const pixelHeight = powerOfTwo(Math.ceil(height * resolution - 1e-6));
-        const key = `${pixelWidth}:${pixelHeight}:${scaleMode}`;
+        return this._getTexture(pixelWidth, pixelHeight, options);
+    }
+
+    /** One of exactly this size, with a frame of `width` and `height`. */
+    _getTexture(pixelWidth: number, pixelHeight: number, options: PooledTextureOptions): Texture {
+        const { width, height, resolution = 1, scaleMode = 'linear', antialias = false } = options;
+        const key = `${pixelWidth}:${pixelHeight}:${scaleMode}:${antialias}`;
         let texture = this.free.get(key)?.pop();
         if (!texture) {
-            const source = new TextureSource({ width: pixelWidth, height: pixelHeight, resolution: 1, scaleMode });
+            const size = { width: pixelWidth, height: pixelHeight, resolution: 1 };
+            const source = new TextureSource({ ...size, scaleMode, antialias });
             texture = new Texture({ source, frame: new Rectangle(), label: 'pooled' });
             this.keys.set(texture, key);
         }

@@ -44,14 +44,15 @@ enum CanvasSampling : uint32_t {
 struct CanvasShaderSlot {
     enum class Kind : uint32_t {
         Value,// OpenGL: a uniform. Words: its components, matrices by column
-        Block,// WebGPU: a uniform buffer. Words: size in bytes, then the contents
+        Block,// A uniform buffer. Words: size in bytes, then the contents
         Texture,// Words: texture id, and on OpenGL its CanvasSampling
         Sampler,// WebGPU. Words: CanvasSampling
+        Storage,// WebGPU: a buffer to read from. Words: its id, offset and size in bytes
     };
     Kind kind = Kind::Value;
     std::string name;// OpenGL
     CanvasValueType type = CanvasValueType::Float;// Value
-    uint32_t count = 1;// Value: length of the array
+    uint32_t count = 1;// Value: length of the array. Block, on OpenGL: its bytes
     uint32_t group = 0;// WebGPU
     uint32_t binding = 0;// WebGPU
 };
@@ -96,6 +97,15 @@ struct CanvasAttribute {
     bool perInstance = false;
 };
 
+// How a draw meets the depth buffer, and which triangles it leaves out. The depth
+// buffer is there from the first draw that tests it, and is cleared with its target.
+enum CanvasDrawFlags : uint32_t {
+    DRAW_TEST_DEPTH = 1u << 0u,// only what is nearer than what is there
+    DRAW_WRITE_DEPTH = 1u << 1u,// with DRAW_TEST_DEPTH
+    DRAW_CULL_BACK = 1u << 2u,// leaves out triangles seen from behind
+    DRAW_CLOCKWISE_FRONT = 1u << 3u,// what the front is; counter-clockwise without
+};
+
 // One draw with a shader of the game's own.
 struct CanvasShaderDraw {
     uint32_t shader = 0;
@@ -105,6 +115,8 @@ struct CanvasShaderDraw {
     uint32_t first = 0;
     uint32_t count = 0;// of indices, or of vertices
     uint32_t instances = 1;
+    uint32_t flags = 0;// CanvasDrawFlags
+    int32_t depthBias = 0;// pushes it away, in the smallest steps of the depth buffer
     std::vector<CanvasAttribute> attributes;
     // The words of every slot of the shader, one slot after the other.
     std::vector<uint32_t> values;
@@ -128,6 +140,7 @@ public:
     // OpenGL: the vertex inputs of a shader and their locations.
     const std::vector<std::pair<std::string, uint32_t>>& GetAttributes(uint32_t id) const;
 
+    // For vertices, and on WebGPU for storage too; or for indices.
     uint32_t CreateBuffer(bool forIndices);
     void UpdateBuffer(uint32_t id, const void* data, size_t bytes);
     void DestroyBuffer(uint32_t id);
@@ -173,6 +186,7 @@ private:
     std::unordered_map<uint32_t, Shader> _shaders;
     std::unordered_map<uint32_t, VertexBuffer> _buffers;
     std::unordered_map<uint32_t, uint32_t> _samplers;// OpenGL, by CanvasSampling
+    std::vector<uint32_t> _blocks;// OpenGL: a uniform buffer for each binding point
     uint32_t _nextId = 1;
     uint32_t _vertexArray = 0;// OpenGL
     uint32_t _fallbackTexture = 0;// transparent, for a texture that is gone
@@ -183,7 +197,8 @@ public:
     struct PassFormat {
         WGPUTextureFormat color = WGPUTextureFormat_RGBA8Unorm;
         uint32_t samples = 1;
-        bool hasDepth = false;
+        bool hasDepth = false;// Depth32Float
+        // For what does not ask for a test of its own.
         WGPUCompareFunction depthCompare = WGPUCompareFunction_Always;
 
         bool operator==(const PassFormat&) const = default;

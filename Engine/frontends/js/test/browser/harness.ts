@@ -43,7 +43,7 @@ export class Harness {
             logLevel: 'error',
             configFile: false,
             server: { port: 0, headers, hmr: false, watch: null },
-            optimizeDeps: { include: ['pixi.js', 'earcut', 'eventemitter3'], entries: [] },
+            optimizeDeps: { include: ['pixi.js', 'pixi.js/advanced-blend-modes', 'earcut', 'eventemitter3'], entries: [] },
             cacheDir: `node_modules/.vite-${backend}-${isolated}`,
         });
         await server.listen();

@@ -1,11 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { AlphaFilter, BlurFilter, Container, FilterSystem, Graphics, Sprite, Texture, TextureSource } from '../../src/index.js';
+import {
+    AlphaFilter,
+    BlurFilter,
+    Container,
+    FilterSystem,
+    Graphics,
+    Mesh,
+    MeshGeometry,
+    Rectangle,
+    Shader,
+    Sprite,
+    Texture,
+    TextureSource,
+} from '../../src/index.js';
 import { Matrix } from '../../src/maths/Matrix.js';
 import { DisplayList } from '../../src/renderer/DisplayList.js';
 import type { Renderer } from '../../src/renderer/Renderer.js';
 
 // What the engine's StageDrawable reads (see stage_drawable.hpp).
-const NAMES = { 1: 'quad', 2: 'geometry', 3: 'push', 4: 'pop', 5: 'target', 6: 'end', 7: 'shader' } as Record<number, string>;
+const NAMES = { 1: 'quad', 2: 'geometry', 3: 'push', 4: 'pop', 5: 'target', 6: 'end', 7: 'shader', 8: 'copy' } as Record<number, string>;
 
 interface Operation {
     name: string;
@@ -18,6 +31,7 @@ interface Operation {
 function read(root: Container): Operation[] {
     const renderer = {
         name: 'webgl',
+        antialias: false,
         resolution: 1,
         _textureId: (source: TextureSource) => source.uid,
         _targetId: (source: TextureSource) => source.uid,
@@ -55,8 +69,12 @@ function read(root: Container): Operation[] {
             at += 13;
         } else if (operation.name === 'shader') {
             operation.blend = words[at + 2];
-            at += 10 + words[at + 9]! * 6;
+            at += 12 + words[at + 11]! * 6;
             at += 1 + words[at]!;
+        } else if (operation.name === 'copy') {
+            operation.xy = [...words.subarray(at + 2, at + 4)];
+            operation.size = [...words.subarray(at + 4, at + 6)];
+            at += 6;
         } else {
             throw new Error(operation.name);
         }
@@ -117,6 +135,49 @@ describe('the display list', () => {
         expect(read(sprite).map(({ name }) => name)).toEqual(['target', 'quad', 'end', 'shader']);
         sprite.x = 1000;
         expect(read(sprite).map(({ name }) => name)).toEqual(['quad']);
+    });
+
+    it('copies what is behind for a blend mode that needs it', () => {
+        const parent = new Container({ blendMode: 'overlay' });
+        parent.addChild(new Sprite({ texture, x: 20, y: 30 }), new Sprite({ texture, x: -4, y: 0 }));
+        const operations = read(parent);
+        const each = ['target', 'quad', 'end', 'copy', 'shader'];
+        expect(operations.map(({ name }) => name)).toEqual([...each, ...each]);
+        expect(operations[1]!.blend).toBe(5);
+        expect(operations[3]).toMatchObject({ xy: [20, 30], size: [10, 10] });
+        expect(operations[8]).toMatchObject({ xy: [0, 0], size: [6, 10] });
+        // Inside a filter, what is behind is what the filter is given.
+        parent.filters = [new AlphaFilter()];
+        const inner = read(parent);
+        expect(inner.map(({ name }) => name)).toEqual(['target', ...each, ...each, 'end', 'shader']);
+        expect(inner[4]!.xy).toEqual([20, 30]);
+        parent.blendMode = 'unheard-of';
+        expect(read(parent).map(({ name }) => name)).toEqual(['target', 'quad', 'quad', 'end', 'shader']);
+    });
+
+    it('draws meshes that meet in depth together, under a mask too', () => {
+        const parent = new Container();
+        const mask = new Graphics().rect(0, 0, 5, 5).fill(0xffffff);
+        const meshes = [0, 1].map(() => new Mesh({ geometry: new MeshGeometry(), texture }));
+        parent.addChild(...meshes, mask);
+        parent.mask = mask;
+        const names = (): string[] => read(parent).map(({ name }) => name);
+        expect(names()).toEqual(['push', 'geometry', 'geometry', 'pop']);
+        const apart = ['target', 'shader', 'end', 'quad'];
+        const shader = Shader.from({ gl: { vertex: 'in vec2 aPosition;', fragment: '' } });
+        for (const mesh of meshes) mesh.shader = shader;
+        expect(names()).toEqual(['push', ...apart, ...apart, 'pop']);
+        for (const mesh of meshes) mesh.state.depthTest = true;
+        expect(names()).toEqual(['push', 'target', 'shader', 'shader', 'end', 'quad', 'pop']);
+    });
+
+    it('needs a shader to show part of a texture on a mesh, or to repeat it', () => {
+        const names = (shown: Texture): string[] =>
+            read(new Mesh({ geometry: new MeshGeometry(), texture: shown })).map(({ name }) => name);
+        expect(names(texture)).toEqual(['geometry']);
+        expect(names(new Texture({ source: texture.source, frame: new Rectangle(0, 0, 5, 5) }))).toEqual(['shader']);
+        const source = new TextureSource({ width: 10, height: 10, addressMode: 'repeat' });
+        expect(names(new Texture({ source }))).toEqual(['shader']);
     });
 
     it('cuts the picture of a filter, and not what goes into it', () => {

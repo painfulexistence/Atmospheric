@@ -109,14 +109,14 @@ const score = new Text({ text: '', style: { fontSize: 30, fontWeight: 'bold', fi
 const detail = new Text({ text: '', style: { fontSize: 14, fill: 0xb8c4ce } });
 score.position.set(18, 14);
 detail.position.set(18, 56);
-const shadow = new Graphics().roundRect(0, 4, 220, 92, 14).fill({ color: 0x10181f, alpha: 0.6 });
+const shadow = new Graphics().roundRect(0, 4, 220, 92, 14).fill({ color: 0x10181f, alpha: 0.35 });
 const blur = new BlurFilter({ strength: 8 });
 blur.padding = 32; // room to fade out in
 shadow.filters = blur;
 hud.addChild(shadow, panel, score, detail);
 hud.position.set(16, 16);
 
-// A shader of our own: a light that runs over the panel when a crate falls.
+// A shader of our own: the panel is frosted glass, and a light runs over it when a crate falls.
 const shine = Filter.from({
     gl: { vertex: shineVertex, fragment: shineFragment },
     gpu: {
@@ -125,6 +125,9 @@ const shine = Filter.from({
     },
     resources: { shine: { uPlace: { value: 2, type: 'f32' } } },
     resolution: 'inherit',
+    antialias: 'inherit',
+    blendRequired: true, // the shader reads what is behind
+    padding: 8, // and a little around it
 });
 panel.filters = shine;
 

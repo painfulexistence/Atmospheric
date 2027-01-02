@@ -56,6 +56,7 @@ static void CreateApplication(val options) {
     });
     IgnoreKeysTypedIntoThePage();
     gsApp->Start();
+    if (GetOr(options, "antialias", false)) GraphicsSubsystem::Get()->renderer->screenSamples = 4;
 }
 
 static void DestroyApplication() {

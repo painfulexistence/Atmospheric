@@ -23,6 +23,8 @@ enum class BlendMode {
     PremultipliedAdditive,// (ONE, ONE)
     PremultipliedMultiply,// (DST_COLOR, ONE_MINUS_SRC_ALPHA)
     Erase,// Takes away what is there (ZERO, ONE_MINUS_SRC_ALPHA)
+    Min,// The smaller of the two, channel by channel
+    Max,// The larger
 };
 
 // Where 2D drawing goes: into a texture from GfxFactory::CreateCanvasTexture, or,
@@ -36,6 +38,15 @@ struct CanvasTarget {
     glm::ivec2 size = glm::ivec2(1);// the used part, in pixels from the first row
     bool clear = false;// the whole texture, before drawing
     glm::vec4 clearColor = glm::vec4(0.0f);// multiplied by its alpha
+};
+
+// A copy of what is there so far, for a shader that mixes its colours with it.
+struct CanvasCopy {
+    uint32_t textureID = 0;// from GfxFactory::CreateCanvasTexture, with one sample
+    // The part of the target to take, in pixels from its top left. It goes to the
+    // top left of the texture; what lies outside the target becomes transparent.
+    glm::ivec2 origin = glm::ivec2(0);
+    glm::ivec2 size = glm::ivec2(0);
 };
 
 struct BatchVertex {
@@ -56,9 +67,10 @@ struct BatchDrawCommand {
     // path applies blend via glBlendFunc state; on WebGPU the whole state
     // lives in the pipeline object, so it has to travel with the command.
     BlendMode blendMode = BlendMode::Alpha;
-    // Set on commands that are not triangles: go on with another target, or draw
-    // with a shader of the game's own.
+    // Set on commands that are not triangles: go on with another target, copy what
+    // is on this one, or draw with a shader of the game's own.
     std::shared_ptr<const CanvasTarget> target;
+    std::shared_ptr<const CanvasCopy> copy;
     std::shared_ptr<const CanvasShaderDraw> shader;
 };
 
@@ -97,6 +109,10 @@ public:
     // can be drawn into and used right after.
     void SetTarget(const CanvasTarget& target);
     void ResetTarget();
+    // Takes a copy of what has been drawn up to here, the 3D world behind it
+    // included. Works in textures and for what is drawn on the screen itself (the
+    // UI layers); anywhere else the copy is transparent.
+    void CopyTarget(const CanvasCopy& copy);
 
     // Shaders and vertex buffers of the game's own.
     CanvasShaders& GetShaders();
@@ -197,11 +213,19 @@ private:
     struct Output {
         uint32_t framebuffer = 0;
         glm::ivec2 size = glm::ivec2(0);
+        // The screen: it can be copied, and its depth buffer is free to use.
+        bool isScreen = false;
+        // Everything drawn is tested against the depth of the 3D world.
+        bool testsDepth = false;
     };
 
     // Called by RenderPasses only (friend classes)
     void BeginBatch(const glm::mat4& viewProj, const Output& output, BlendMode blendMode = BlendMode::Alpha);
     void EndBatch();
+    // Finishes what is being drawn on, before something else is.
+    void LeaveTarget();
+    // OpenGL: what the flags of a draw ask for, or afterwards, what it was before.
+    void UseDrawState(const CanvasShaderDraw& draw, bool isOn);
 
     void StartBatch();
     // Ends the batch if this much more does not fit in it.

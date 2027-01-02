@@ -42,6 +42,8 @@ public:
     // Returns the current swapchain texture view (caller must wgpuTextureViewRelease).
     // Returns nullptr if the surface isn't ready yet.
     static WGPUTextureView GetCurrentSwapchainView();
+    // The texture itself, to read it too (caller must wgpuTextureRelease).
+    static WGPUTexture GetCurrentSwapchainTexture();
     static void PresentSwapchain();
     // The surface keeps the size it was configured with; call when the window's
     // framebuffer changes. No-op before the surface exists.
@@ -92,11 +94,26 @@ public:
     static uint32_t UploadTextureRGBA16F(const float* rgba, int w, int h);
 
     // A transparent RGBA texture to draw into (BatchRenderer2D::SetTarget), and to
-    // draw with like any other. UpdateTexture2D must not be used on it.
-    static TextureHandle CreateCanvasTexture(int w, int h, TextureFilter filter = TextureFilter::Linear);
+    // draw with like any other. UpdateTexture2D must not be used on it. With more than
+    // one sample (4, as far as the device goes) the edges drawn into it are smooth.
+    static TextureHandle
+        CreateCanvasTexture(int w, int h, TextureFilter filter = TextureFilter::Linear, int samples = 1);
 
-    // OpenGL: a framebuffer that draws into an RGBA texture. It goes with the texture.
+    // OpenGL: a framebuffer with an RGBA texture in it, to read it or copy into it. It
+    // goes with the texture.
     static uint32_t GetFramebuffer(TextureHandle id);
+
+    // OpenGL: the framebuffer to draw into a canvas texture with: the one above, or one
+    // with more samples.
+    static uint32_t GetDrawFramebuffer(TextureHandle id);
+    // OpenGL: brings what was drawn with more samples into the texture itself.
+    static void ResolveCanvasTexture(TextureHandle id);
+    // OpenGL: gives the draw framebuffer, which must be bound, a depth buffer. It is
+    // cleared when it holds nothing of use.
+    static void UseCanvasDepth(TextureHandle id);
+    // What is in the depth buffer of a canvas texture is no longer wanted: call it when
+    // the colours are cleared.
+    static void ForgetCanvasDepth(TextureHandle id);
 
     // Copies part of an RGBA texture out, rows from the top, and waits for it: for
     // saving pictures, not for every frame.
@@ -139,6 +156,16 @@ public:
     // Returns nullptr if the ID is unknown.
     static WGPUTexture GetWGPUTexture(TextureHandle id);
 
+    // What a render pass into a canvas texture needs.
+    struct CanvasAttachments {
+        WGPUTexture texture = nullptr;
+        WGPUTexture multisampled = nullptr;// to draw on, with `texture` to resolve to
+        uint32_t samples = 1;
+        WGPUTexture depth = nullptr;// Depth32Float, when asked for
+        bool clearDepth = false;// it holds nothing of use
+    };
+    static CanvasAttachments GetCanvasAttachments(TextureHandle id, bool withDepth);
+
     // WebGPU-only: uploads pre-transcoded block-compressed texture data.
     // `format` must match GetSupportedCompressionFormat() (caller transcodes
     // accordingly); `w`/`h` must be multiples of 4 (the block size for all of
@@ -162,7 +189,17 @@ public:
 #endif
 
 private:
-    static std::unordered_map<uint32_t, uint32_t> _framebuffers;// by texture
+    struct Framebuffer {// OpenGL
+        uint32_t texture = 0;// holds the texture itself
+        uint32_t multisampled = 0;
+        uint32_t color = 0;// renderbuffer of `multisampled`
+        uint32_t depth = 0;// renderbuffer of the one that is drawn on
+        int width = 0;
+        int height = 0;
+        int samples = 1;
+        bool isDepthStale = true;
+    };
+    static std::unordered_map<uint32_t, Framebuffer> _framebuffers;// by texture
     static GfxBackend _backend;
     static TextureCompressionFormat _compressionFormat;
 
@@ -174,6 +211,11 @@ private:
     struct GpuTexEntry {
         WGPUTexture tex = nullptr;
         TextureFilter filter = TextureFilter::Linear;
+        // Canvas textures only.
+        uint32_t samples = 1;
+        WGPUTexture multisampled = nullptr;
+        WGPUTexture depth = nullptr;
+        bool isDepthStale = true;
     };
     static std::unordered_map<uint32_t, GpuTexEntry> _gpuTextures;
     static uint32_t _nextTexID;

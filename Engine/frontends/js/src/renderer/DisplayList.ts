@@ -8,6 +8,7 @@ import { warnOnce } from '../utils.js';
 import type { Geometry } from './Geometry.js';
 import type { Renderer } from './Renderer.js';
 import type { Shader } from './Shader.js';
+import type { State } from './State.js';
 import type { StageGeometry } from './StageGeometry.js';
 import { type Given, encodeShader } from './encodeShader.js';
 
@@ -19,6 +20,7 @@ const CLIP_POP = 4;
 const TARGET_PUSH = 5;
 const TARGET_POP = 6;
 const SHADER = 7;
+const COPY = 8;
 
 /** The engine's BlendMode (batch_renderer_2d.hpp), for colours multiplied by alpha. */
 const BLEND_MODES: Record<string, number> = {
@@ -32,6 +34,8 @@ const BLEND_MODES: Record<string, number> = {
     'screen-npm': 4,
     none: 0,
     erase: 8,
+    min: 9,
+    max: 10,
 };
 
 function blendModeId(mode: BlendMode): number {
@@ -57,6 +61,8 @@ export interface ListTarget {
     pixelHeight: number;
     /** How much of the list's coordinates one point of the scene takes. */
     scale: number;
+    /** Whether edges drawn on it are smooth. */
+    antialias: boolean;
     /** What the scene as a whole is drawn on: this, or the one a filter's texture is for. */
     root: ListTarget;
 }
@@ -85,7 +91,7 @@ export class DisplayList {
         this.masks = 0;
         this.outer.length = 0;
         const size = { x: 0, y: 0, width, height, pixelWidth: width, pixelHeight: height };
-        this.target = { source: null, ...size, scale } as ListTarget;
+        this.target = { source: null, ...size, scale, antialias: this.renderer.antialias } as ListTarget;
         this.target.root = this.target;
     }
 
@@ -120,41 +126,73 @@ export class DisplayList {
     /** Draws a scene of its own on a texture, whose top left is at (x, y). `draw` gets where points go. */
     drawInto(texture: Texture, x: number, y: number, clear: ArrayLike<number> | null, draw: (world: Matrix) => void): void {
         const { source } = texture;
-        const { pixelWidth, pixelHeight, resolution: scale } = source;
+        const { pixelWidth, pixelHeight, resolution: scale, antialias } = source;
         const area = { x: x * scale, y: y * scale, width: pixelWidth, height: pixelHeight };
-        this.pushTarget({ source, ...area, pixelWidth, pixelHeight, scale }, null, clear);
+        this.pushTarget({ source, ...area, pixelWidth, pixelHeight, scale, antialias }, null, clear);
         draw(new Matrix(scale, 0, 0, scale, 0, 0));
         this.popTarget();
+    }
+
+    /** Takes a part of what is being drawn on, in pixels from its top left, as it is now. */
+    copyTarget(into: TextureSource, x: number, y: number, width: number, height: number): void {
+        const id = this.renderer._targetId(into);
+        let i = this.reserve(6);
+        const { words } = this;
+        words[i++] = COPY;
+        words[i++] = id;
+        words[i++] = x;
+        words[i++] = y;
+        words[i++] = width;
+        words[i++] = height;
     }
 
     /**
      * Triangles drawn by a shader. What it is given besides its own resources may
      * depend on the target, so it is asked for when that is known.
      */
-    shader(shader: Shader, geometry: Geometry, blend: BlendMode, given: (target: ListTarget) => Given): void {
+    shader(
+        shader: Shader,
+        geometry: Geometry,
+        blend: BlendMode,
+        given: (target: ListTarget) => Given,
+        state?: State,
+    ): void {
         if (this.masks) {
             // Masks cut triangles before they are drawn, and these are only known to the
             // shader: draw it apart, and then its picture under the masks.
-            const { target } = this;
-            this.apart(target.x, target.y, target.width, target.height, target.pixelWidth / target.width, blend, () =>
-                this.shader(shader, geometry, 'none', given),
-            );
+            this.wholeApart(blend, () => this.shader(shader, geometry, 'none', given, state));
             return;
         }
-        const encoded = encodeShader(this.renderer, shader, geometry, blendModeId(blend), given(this.target));
+        const encoded = encodeShader(this.renderer, shader, geometry, blendModeId(blend), given(this.target), state);
         if (!encoded) return;
         const at = this.reserve(1 + encoded.length);
         this.words[at] = SHADER;
         this.words.set(encoded, at + 1);
     }
 
+    /** `apart` for all that is being drawn on. */
+    wholeApart(blend: BlendMode, draw: () => void): void {
+        const { x, y, width, height, pixelWidth, antialias } = this.target;
+        this.apart(x, y, width, height, pixelWidth / width, blend, draw, antialias);
+    }
+
     /** Draws a rectangle of the scene into a texture of its own, and then that. */
-    apart(x: number, y: number, width: number, height: number, resolution: number, blend: BlendMode, draw: (into: Texture) => void): void {
-        const texture = TexturePool.getOptimalTexture({ width, height, resolution });
+    apart(
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        resolution: number,
+        blend: BlendMode,
+        draw: (into: Texture) => void,
+        antialias = false,
+    ): void {
+        const texture = TexturePool.getOptimalTexture({ width, height, resolution, antialias });
         const pixelWidth = Math.ceil(width * resolution - 1e-6);
         const pixelHeight = Math.ceil(height * resolution - 1e-6);
         const area = { x, y, width: pixelWidth / resolution, height: pixelHeight / resolution, pixelWidth, pixelHeight };
-        this.pushTarget({ source: texture.source, ...area, scale: this.target.scale }, this.target.root, [0, 0, 0, 0]);
+        const { scale, root } = this.target;
+        this.pushTarget({ source: texture.source, ...area, scale, antialias }, root, [0, 0, 0, 0]);
         draw(texture);
         this.popTarget();
         this.quad(texture.source, UNMOVED, x, y, x + width, y + height, texture.uvs, 0xffffff, 1, blend);

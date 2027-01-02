@@ -15,12 +15,10 @@ for (const { backend, isolated, build } of setups) {
         });
         afterAll(() => harness?.stop());
 
-        const all = Object.keys(scenes).map((scene) => [scene, 1] as const);
-        const sharp = ['filters', 'shaders', 'targets', 'pictureMasks', 'cached'].map((scene) => [scene, 2] as const);
-        it.each([...all, ...sharp])('%s ×%i', async (scene, resolution) => {
-            // The engine does not smooth the edges of the stage on WebGPU.
-            const antialias = backend === 'webgpu' ? 'off' : 'on';
-            // PixiJS draws with WebGL in both: it is the reference, not what is tested.
+        const all = Object.keys(scenes).map((scene) => [scene, 1, 'on'] as const);
+        const sharp = ['filters', 'shaders', 'targets', 'pictureMasks', 'cached', 'behind', 'smooth'].map((scene) => [scene, 2, 'on'] as const);
+        const rough = ['shapes', 'behind', 'depth'].map((scene) => [scene, 1, 'off'] as const);
+        it.each([...all, ...sharp, ...rough])('%s ×%i, smooth edges %s', async (scene, resolution, antialias) => {
             const draw = async (lib: string, preference: string): Promise<PNG> => {
                 const { page, problems } = await harness.open({
                     lib,
@@ -34,11 +32,14 @@ for (const { backend, isolated, build } of setups) {
                 await page.close();
                 return picture;
             };
-            const theirs = await draw('pixi', 'webgl');
+            // The same backend smooths edges the same way. But with WebGPU, PixiJS has the two
+            // halves of "soft-light" the wrong way round, and cannot bind a texture of floats.
+            const needsWebGL = scene === 'blendModes' || scene === 'shaders';
+            const theirs = await draw('pixi', needsWebGL ? 'webgl' : backend);
             const ours = await draw('atmos', backend);
             const { share, solid, image } = compare(theirs, ours);
             for (const [name, picture] of Object.entries({ theirs, ours, diff: image })) {
-                writeFileSync(`${out}/${build}-${scene}@${resolution}-${name}.png`, PNG.sync.write(picture));
+                writeFileSync(`${out}/${build}-${scene}@${resolution}${antialias === 'on' ? '' : '-rough'}-${name}.png`, PNG.sync.write(picture));
             }
             expect(solid, 'pixels inside shapes').toBeLessThan(0.0005);
             expect(share, 'pixels in all').toBeLessThan(0.01);

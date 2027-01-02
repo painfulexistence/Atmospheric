@@ -72,6 +72,7 @@ export class Application {
             height,
             resolution,
             autoDensity: options.autoDensity ?? false,
+            antialias: options.antialias ?? false,
             background: options.background ?? options.backgroundColor ?? 0x000000,
             backgroundAlpha: options.backgroundAlpha ?? 1,
         });

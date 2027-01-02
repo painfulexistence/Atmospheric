@@ -4,6 +4,8 @@
 #include "gl_render_target.hpp"
 #include "globals.hpp"// glad / GLES3
 #include <algorithm>
+#include <array>
+#include <utility>
 #include <vector>
 
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
@@ -15,7 +17,7 @@
 
 // ── Static member definitions ────────────────────────────────────────────────
 GfxBackend GfxFactory::_backend = GfxBackend::OpenGL;
-std::unordered_map<uint32_t, uint32_t> GfxFactory::_framebuffers;
+std::unordered_map<uint32_t, GfxFactory::Framebuffer> GfxFactory::_framebuffers;
 TextureCompressionFormat GfxFactory::_compressionFormat = TextureCompressionFormat::None;
 
 #if defined(__EMSCRIPTEN__) && defined(AE_USE_WEBGPU)
@@ -169,13 +171,18 @@ void GfxFactory::Init() {
 }
 
 #if defined(AE_USE_WEBGPU)
-WGPUTextureView GfxFactory::GetCurrentSwapchainView() {
+WGPUTexture GfxFactory::GetCurrentSwapchainTexture() {
     if (!_surface) return nullptr;
     WGPUSurfaceTexture st{};
     wgpuSurfaceGetCurrentTexture(_surface, &st);
-    if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal) return nullptr;
-    WGPUTextureView view = wgpuTextureCreateView(st.texture, nullptr);
-    wgpuTextureRelease(st.texture);
+    return st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ? st.texture : nullptr;
+}
+
+WGPUTextureView GfxFactory::GetCurrentSwapchainView() {
+    WGPUTexture texture = GetCurrentSwapchainTexture();
+    if (!texture) return nullptr;
+    WGPUTextureView view = wgpuTextureCreateView(texture, nullptr);
+    wgpuTextureRelease(texture);
     return view;
 }
 
@@ -184,7 +191,8 @@ void GfxFactory::ResizeSwapchain(int width, int height) {
     WGPUSurfaceConfiguration cfg{};
     cfg.device = _wgpuDevice;
     cfg.format = _swapchainFormat;
-    cfg.usage = WGPUTextureUsage_RenderAttachment;
+    // Read by GPUCanvasPass, for what is drawn over it.
+    cfg.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
     cfg.width = static_cast<uint32_t>(width);
     cfg.height = static_cast<uint32_t>(height);
     cfg.presentMode = WGPUPresentMode_Fifo;
@@ -440,7 +448,7 @@ uint32_t GfxFactory::UploadTextureRGBA32F(const float* rgba, int w, int h) {
     return static_cast<uint32_t>(texID);
 }
 
-TextureHandle GfxFactory::CreateCanvasTexture(int w, int h, TextureFilter filter) {
+TextureHandle GfxFactory::CreateCanvasTexture(int w, int h, TextureFilter filter, int samples) {
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (_backend == GfxBackend::WebGPU && _wgpuDevice) {
         WGPUTextureDescriptor td{};
@@ -452,24 +460,125 @@ TextureHandle GfxFactory::CreateCanvasTexture(int w, int h, TextureFilter filter
         td.mipLevelCount = 1;
         td.sampleCount = 1;
         const uint32_t id = _nextTexID++;
-        _gpuTextures[id] = { wgpuDeviceCreateTexture(_wgpuDevice, &td), filter };// starts out transparent
+        GpuTexEntry& entry = _gpuTextures[id];
+        entry.tex = wgpuDeviceCreateTexture(_wgpuDevice, &td);// starts out transparent
+        entry.filter = filter;
+        if (samples > 1) {
+            entry.samples = 4;// the only other number WebGPU has
+            td.usage = WGPUTextureUsage_RenderAttachment;
+            td.sampleCount = entry.samples;
+            entry.multisampled = wgpuDeviceCreateTexture(_wgpuDevice, &td);
+        }
         return TextureHandle{ id };
     }
 #endif
     const std::vector<uint8_t> transparent(static_cast<size_t>(w) * h * 4);
-    return UploadTexture2D(transparent.data(), w, h, filter);
+    const TextureHandle id = UploadTexture2D(transparent.data(), w, h, filter);
+    GLint most = 1;
+    if (samples > 1) glGetIntegerv(GL_MAX_SAMPLES, &most);
+    Framebuffer& framebuffer = _framebuffers[id.id];
+    framebuffer.width = w;
+    framebuffer.height = h;
+    framebuffer.samples = std::clamp(samples, 1, std::max<int>(most, 1));
+    return id;
 }
 
 uint32_t GfxFactory::GetFramebuffer(TextureHandle id) {
-    auto it = _framebuffers.find(id.id);
-    if (it != _framebuffers.end()) return it->second;
-    GLuint framebuffer = 0;
-    glGenFramebuffers(1, &framebuffer);
-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id.id, 0);
-    _framebuffers[id.id] = framebuffer;
-    return framebuffer;
+    Framebuffer& framebuffer = _framebuffers[id.id];
+    if (!framebuffer.texture) {
+        glGenFramebuffers(1, &framebuffer.texture);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.texture);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id.id, 0);
+    }
+    return framebuffer.texture;
 }
+
+uint32_t GfxFactory::GetDrawFramebuffer(TextureHandle id) {
+    Framebuffer& framebuffer = _framebuffers[id.id];
+    if (framebuffer.samples == 1) return GetFramebuffer(id);
+    if (!framebuffer.multisampled) {
+        glGenRenderbuffers(1, &framebuffer.color);
+        glBindRenderbuffer(GL_RENDERBUFFER, framebuffer.color);
+        glRenderbufferStorageMultisample(
+            GL_RENDERBUFFER, framebuffer.samples, GL_RGBA8, framebuffer.width, framebuffer.height
+        );
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        glGenFramebuffers(1, &framebuffer.multisampled);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.multisampled);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, framebuffer.color);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    return framebuffer.multisampled;
+}
+
+void GfxFactory::ResolveCanvasTexture(TextureHandle id) {
+    const uint32_t texture = GetFramebuffer(id);
+    const Framebuffer& framebuffer = _framebuffers[id.id];
+    if (!framebuffer.multisampled) return;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer.multisampled);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, texture);
+    const int w = framebuffer.width;
+    const int h = framebuffer.height;
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+void GfxFactory::UseCanvasDepth(TextureHandle id) {
+    Framebuffer& framebuffer = _framebuffers[id.id];
+    if (!framebuffer.depth) {
+        glGenRenderbuffers(1, &framebuffer.depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, framebuffer.depth);
+        if (framebuffer.samples > 1) {
+            glRenderbufferStorageMultisample(
+                GL_RENDERBUFFER, framebuffer.samples, GL_DEPTH_COMPONENT24, framebuffer.width, framebuffer.height
+            );
+        } else {
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, framebuffer.width, framebuffer.height);
+        }
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, framebuffer.depth);
+    }
+    if (!framebuffer.isDepthStale) return;
+    framebuffer.isDepthStale = false;
+    glDepthMask(GL_TRUE);
+    glClear(GL_DEPTH_BUFFER_BIT);
+}
+
+void GfxFactory::ForgetCanvasDepth(TextureHandle id) {
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+    if (_backend == GfxBackend::WebGPU) {
+        auto it = _gpuTextures.find(id.id);
+        if (it != _gpuTextures.end()) it->second.isDepthStale = true;
+        return;
+    }
+#endif
+    _framebuffers[id.id].isDepthStale = true;
+}
+
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+GfxFactory::CanvasAttachments GfxFactory::GetCanvasAttachments(TextureHandle id, bool withDepth) {
+    auto it = _gpuTextures.find(id.id);
+    if (it == _gpuTextures.end()) return {};
+    GpuTexEntry& entry = it->second;
+    if (withDepth && !entry.depth) {
+        WGPUTextureDescriptor td{};
+        td.size = { wgpuTextureGetWidth(entry.tex), wgpuTextureGetHeight(entry.tex), 1 };
+        td.format = WGPUTextureFormat_Depth32Float;
+        td.usage = WGPUTextureUsage_RenderAttachment;
+        td.dimension = WGPUTextureDimension_2D;
+        td.mipLevelCount = 1;
+        td.sampleCount = entry.samples;
+        entry.depth = wgpuDeviceCreateTexture(_wgpuDevice, &td);
+        entry.isDepthStale = true;
+    }
+    CanvasAttachments out{ .texture = entry.tex, .multisampled = entry.multisampled, .samples = entry.samples };
+    if (withDepth) {
+        out.depth = entry.depth;
+        out.clearDepth = std::exchange(entry.isDepthStale, false);
+    }
+    return out;
+}
+#endif
 
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
 // WebGPU hands pixels out only later, but a canvas can be read at once, so the
@@ -706,7 +815,8 @@ void GfxFactory::ReleaseTexture(TextureHandle id) {
     if (_backend == GfxBackend::WebGPU) {
         auto it = _gpuTextures.find(id.id);
         if (it != _gpuTextures.end()) {
-            wgpuTextureRelease(it->second.tex);
+            for (WGPUTexture texture : { it->second.tex, it->second.multisampled, it->second.depth })
+                if (texture) wgpuTextureRelease(texture);
             _gpuTextures.erase(it);
         }
         return;
@@ -714,7 +824,11 @@ void GfxFactory::ReleaseTexture(TextureHandle id) {
 #endif
     auto framebuffer = _framebuffers.find(id.id);
     if (framebuffer != _framebuffers.end()) {
-        glDeleteFramebuffers(1, &framebuffer->second);
+        // Zeros are ignored.
+        const std::array<GLuint, 2> framebuffers = { framebuffer->second.texture, framebuffer->second.multisampled };
+        const std::array<GLuint, 2> renderbuffers = { framebuffer->second.color, framebuffer->second.depth };
+        glDeleteFramebuffers(2, framebuffers.data());
+        glDeleteRenderbuffers(2, renderbuffers.data());
         _framebuffers.erase(framebuffer);
     }
     auto texID = static_cast<GLuint>(id.id);

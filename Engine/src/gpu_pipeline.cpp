@@ -45,6 +45,14 @@ WGPUBlendState GpuBlendStateOf(GpuPipelineBuilder::Blend blend) {
         blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_OneMinusSrcAlpha };
         blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_OneMinusSrcAlpha };
         break;
+    case GpuPipelineBuilder::Blend::Min:
+        blendState.color = { WGPUBlendOperation_Min, WGPUBlendFactor_One, WGPUBlendFactor_One };
+        blendState.alpha = blendState.color;
+        break;
+    case GpuPipelineBuilder::Blend::Max:
+        blendState.color = { WGPUBlendOperation_Max, WGPUBlendFactor_One, WGPUBlendFactor_One };
+        blendState.alpha = blendState.color;
+        break;
     }
     return blendState;
 }

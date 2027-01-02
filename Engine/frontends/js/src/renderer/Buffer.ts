@@ -34,9 +34,32 @@ export interface BufferOptions {
     shrinkToFit?: boolean;
 }
 
+/** Part of a buffer, for a uniform block or a storage buffer of a shader. */
+export class BufferResource extends EventEmitter {
+    readonly uid = uid();
+    readonly _resourceType = 'bufferResource';
+    buffer: Buffer;
+    /** In bytes. */
+    readonly offset: number;
+    readonly size: number;
+
+    constructor({ buffer, offset = 0, size }: { buffer: Buffer; offset?: number; size?: number }) {
+        super();
+        this.buffer = buffer;
+        this.offset = offset;
+        this.size = size ?? buffer.data.byteLength - offset;
+    }
+
+    destroy(destroyBuffer = false): void {
+        if (destroyBuffer) this.buffer.destroy();
+        this.removeAllListeners();
+    }
+}
+
 /** Numbers for the GPU. Call `update()` after changing them in place. */
 export class Buffer extends EventEmitter {
     readonly uid = uid();
+    readonly _resourceType = 'buffer';
     readonly usage: number;
     label?: string;
     destroyed = false;

@@ -1030,6 +1030,9 @@ public:
     // Off: skip the world (shadows, lighting, post-processing) and draw only the
     // UI layers over clearColor — all a pure 2D/UI app needs.
     bool sceneEnabled = true;
+    // WebGPU: 4 smooths the edges of what UIPass draws, 1 does not. OpenGL has it from
+    // the window (WindowProps::samples).
+    uint32_t screenSamples = 1;
 
     // Equirectangular HDR environment map (RGBA16F, from AssetManager::LoadHDR).
     // When valid, SkyboxPass renders it as the sky (and later IBL phases source

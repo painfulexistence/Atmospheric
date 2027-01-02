@@ -99,7 +99,7 @@ export interface GpuBinding {
     group: number;
     binding: number;
     name: string;
-    kind: 'uniform' | 'texture' | 'sampler';
+    kind: 'uniform' | 'texture' | 'sampler' | 'storage';
 }
 
 function findBindings(source: string): GpuBinding[] {
@@ -110,6 +110,7 @@ function findBindings(source: string): GpuBinding[] {
         const at = (what: string): number => Number(new RegExp(`@${what}\\(\\s*(\\d+)`).exec(where!)![1]);
         let kind: GpuBinding['kind'];
         if (space?.trim() === 'uniform') kind = 'uniform';
+        else if (/^storage(\s*,\s*read)?$/.test(space?.trim() ?? '')) kind = 'storage';
         else if (type!.trim() === 'sampler') kind = 'sampler';
         else if (type!.trim().startsWith('texture_2d<f32')) kind = 'texture';
         else {

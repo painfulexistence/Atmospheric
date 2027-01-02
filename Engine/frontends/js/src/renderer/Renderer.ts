@@ -117,6 +117,7 @@ export class Renderer extends EventEmitter<RendererEvents> {
             height: number;
             resolution: number;
             autoDensity: boolean;
+            antialias: boolean;
             background: ColorSource;
             backgroundAlpha: number;
         },
@@ -126,6 +127,7 @@ export class Renderer extends EventEmitter<RendererEvents> {
         this.type = engine.isWebGPU() ? RendererType.WEBGPU : RendererType.WEBGL;
         this._resolution = options.resolution;
         this.autoDensity = options.autoDensity;
+        this.antialias = options.antialias;
         this.background = new BackgroundSystem(options.background, options.backgroundAlpha, (color, alpha) =>
             engine.setClearColor(color.red * alpha, color.green * alpha, color.blue * alpha, alpha),
         );
@@ -140,6 +142,8 @@ export class Renderer extends EventEmitter<RendererEvents> {
     }
 
     readonly autoDensity: boolean;
+    /** Whether edges on the canvas are smooth. */
+    readonly antialias: boolean;
 
     get resolution(): number {
         return this._resolution;
@@ -280,7 +284,7 @@ export class Renderer extends EventEmitter<RendererEvents> {
         if (known?.isTarget && known.width === width && known.height === height && known.nearest === nearest) {
             return known.id;
         }
-        const id = this.engine.createCanvasTexture(width, height, nearest);
+        const id = this.engine.createCanvasTexture(width, height, nearest, source.antialias);
         this.keepTexture(source, { id, version: source.version, width, height, nearest, isTarget: true });
         return id;
     }
@@ -377,6 +381,7 @@ export class Renderer extends EventEmitter<RendererEvents> {
             width: Math.trunc(Math.max(width, 1 / resolution)) || 1,
             height: Math.trunc(Math.max(height, 1 / resolution)) || 1,
             resolution,
+            antialias: options.antialias || this.antialias,
             textureOptions: { defaultAnchor },
         });
         this.render({ container, target, clearColor, transform: new Matrix().translate(-x, -y) });

@@ -105,7 +105,7 @@ export interface EngineModule {
     createTexture(pixels: number, width: number, height: number, nearest: boolean): number;
     updateTexture(id: number, pixels: number, width: number, height: number): void;
     destroyTexture(id: number): void;
-    createCanvasTexture(width: number, height: number, nearest: boolean): number;
+    createCanvasTexture(width: number, height: number, nearest: boolean, antialias: boolean): number;
     createFloatTexture(pixels: number, width: number, height: number): number;
     readTexture(id: number, x: number, y: number, width: number, height: number, out: number): void;
     reserveDisplayList(words: number): number;

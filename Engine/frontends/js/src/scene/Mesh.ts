@@ -4,11 +4,12 @@ import type { PointData } from '../maths/Point.js';
 import { Buffer, BufferUsage } from '../renderer/Buffer.js';
 import type { DisplayList, ListTarget } from '../renderer/DisplayList.js';
 import { Geometry, type Topology } from '../renderer/Geometry.js';
-import type { Shader } from '../renderer/Shader.js';
+import { Shader } from '../renderer/Shader.js';
 import { State } from '../renderer/State.js';
 import { UniformGroup } from '../renderer/UniformGroup.js';
 import type { Given } from '../renderer/encodeShader.js';
 import { Texture } from '../textures/Texture.js';
+import { meshPrograms } from './meshPrograms.js';
 import { type BlendMode, type ContainerOptions, applyOptions } from './Container.js';
 import { ViewContainer } from './ViewContainer.js';
 
@@ -79,6 +80,23 @@ const localUniforms = new UniformGroup({
     uColor: { type: 'vec4<f32>' },
     uRound: { value: 0, type: 'f32' },
 });
+/** For meshes that show a texture, when the engine cannot simply draw their triangles. */
+const textureUniforms = new UniformGroup({ uTextureMatrix: { value: new Matrix(), type: 'mat3x3<f32>' } });
+let pictureShader: Shader | undefined;
+
+/** Whether coordinates of `texture` are those of its source, and stay within it. */
+function coversSource({ noFrame, trim, rotate, source }: Texture): boolean {
+    return noFrame && !trim && !rotate && source.style._staysInside;
+}
+
+/** From coordinates of a texture, 0 to 1, to those of its source. */
+function placeInSource({ uvs, trim, orig }: Texture, out: Matrix): void {
+    out.set(uvs.x1 - uvs.x0, uvs.y1 - uvs.y0, uvs.x3 - uvs.x0, uvs.y3 - uvs.y0, uvs.x0, uvs.y0);
+    if (!trim) return;
+    const { x, y, width, height } = trim;
+    out.append(new Matrix(orig.width / width, 0, 0, orig.height / height, -x / width, -y / height));
+}
+
 const automatic: Record<string, UniformGroup> = { globalUniforms, localUniforms };
 
 /** A geometry drawn with a texture, or with a shader of the game's own. */
@@ -128,14 +146,15 @@ export class Mesh<G extends Geometry = MeshGeometry, S extends Shader = Shader> 
     }
 
     protected override drawSelf(list: DisplayList, world: Matrix, tint: number, alpha: number, blend: BlendMode): void {
-        const { geometry, texture, shader, state } = this;
+        const { geometry, texture, state } = this;
         const mode = state.blend ? blend : 'none';
-        if (!shader) {
+        if (!this.shader && state._isPlain && coversSource(texture)) {
             const triangles = geometry._toStage();
             list.geometry(triangles, 0, triangles.indices.length, texture.source, world, tint, alpha, mode);
             return;
         }
-        list.shader(shader, geometry, mode, (target) => this.describe(list, target, world, tint, alpha));
+        const shader = this.shader ?? (pictureShader ??= new Shader(meshPrograms));
+        list.shader(shader, geometry, mode, (target) => this.describe(list, target, world, tint, alpha), state);
     }
 
     private describe(list: DisplayList, target: ListTarget, world: Matrix, tint: number, alpha: number): Given {
@@ -153,9 +172,19 @@ export class Mesh<G extends Geometry = MeshGeometry, S extends Shader = Shader> 
         local.uColor.set([16, 8, 0].map((shift) => (((tint >> shift) & 255) / 255) * alpha));
         local.uColor[3] = alpha;
         local.uRound = this.roundPixels ? 1 : 0;
+        const uniforms = [globalUniforms, localUniforms];
+        const find: Given['find'] = ({ group, name }) => (group < 2 ? automatic[name] : undefined);
+        if (this.shader) {
+            const { resources } = this.shader;
+            return { uniforms, find: (binding) => (binding.name in resources ? undefined : find(binding)) };
+        }
+        const { texture } = this;
+        placeInSource(texture, textureUniforms.uniforms.uTextureMatrix);
+        const own: Record<string, unknown> = { uTexture: texture, uSampler: texture, textureUniforms };
         return {
-            uniforms: [globalUniforms, localUniforms],
-            find: ({ group, name }) => (group < 2 && !(name in this.shader!.resources) ? automatic[name] : undefined),
+            uniforms: [...uniforms, textureUniforms],
+            textures: { uTexture: texture.source },
+            find: (binding) => find(binding) ?? own[binding.name],
         };
     }
 }

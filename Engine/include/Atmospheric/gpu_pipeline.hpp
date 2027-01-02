@@ -272,6 +272,8 @@ public:
         PremultipliedAdditive,// 1, 1
         PremultipliedMultiply,// dst, 1-src.a
         Erase,// 0, 1-src.a
+        Min,
+        Max,
     };
 
     // Enable standard src-alpha / one-minus-src-alpha blending (kept for
