@@ -241,8 +241,8 @@ scale:
   LOD-switch pop entirely — the tese shader already samples the heightmap, so
   it needs only the coarser mip + a morph factor.
 - **Shared tile vertex buffers**: tiles currently own per-slot VBs. The
-  batcher now keys on (mesh, material) with material decoupled into
-  RenderCommand, so the remaining work is per-instance heightmap binding in
+  render list keys on (mesh, material), with the material apart from
+  the mesh, so the remaining work is per-instance heightmap binding in
   the TERRAIN pass; then all tiles of an LOD share one grid mesh
   (~25MB → ~1MB, and instanced draws).
 

@@ -247,6 +247,76 @@ for (const { backend, isolated, build } of setups) {
             await clear();
         });
 
+        it('shows the 3D world as it is now, with the shadows of what is out of sight', async () => {
+            const { page } = await harness.open({ preference: backend });
+            const look = async (x: number, y: number): Promise<number[]> => {
+                const { data, width } = await harness.shoot(page);
+                return [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + 3)];
+            };
+            // From above: one unit is 20 pixels at the height of the floor.
+            const middle = await page.evaluate(() => {
+                const { world } = app;
+                const { width, height } = app.screen;
+                const fov = (2 * Math.atan(height / 40 / 10) * 180) / Math.PI;
+                world.spawn({ position: [0, 10, 0.01] }).addCamera({ fov, lookAt: [0, 0, 0] });
+                world
+                    .spawn()
+                    .addLight({ type: 'directional', direction: [0.01, -1, 0], ambient: 0x202020, intensity: 2, castShadow: true, shadowDistance: 40 });
+                const box = world.createBox();
+                const white = world.createMaterial({ color: 0xffffff });
+                const red = world.createMaterial({ color: 0xff2020 });
+                const green = world.createMaterial({ color: 0x20ff20 });
+                world.spawn({ position: [0, -0.5, 0], scale: [40, 1, 40] }).addMesh(box, white);
+                const reds = Array.from({ length: 8 }, (_, i) =>
+                    world.spawn({ position: [i - 4, 0.1, 4], scale: 0.5 }).addMesh(box, red),
+                );
+                const roof = world.spawn({ position: [0, 14, 0], scale: [3, 1, 3] }).addMesh(box, white);
+                Object.assign(window, { reds, roof, box, green });
+                app.render();
+                return [width / 2, height / 2];
+            });
+            const [x, y] = middle as [number, number];
+            type Scene = { reds: Atmos.Entity[]; roof: Atmos.Entity; box: ReturnType<Atmos.World['createBox']>; green: ReturnType<Atmos.World['createMaterial']> };
+            const change = (kind: string): Promise<void> =>
+                page.evaluate((kind) => {
+                    const { reds, roof, box, green } = window as never as Scene;
+                    if (kind === 'roof aside') roof.x = 12;
+                    if (kind === 'roof back') roof.x = 0;
+                    if (kind === 'roof hidden') roof.visible = false;
+                    if (kind === 'reds') {
+                        reds[0]!.visible = false;
+                        reds[1]!.addMesh(box, green);
+                        reds[2]!.destroy();
+                        reds[3]!.z = 2;
+                    }
+                    app.render();
+                }, kind);
+
+            const shaded = (await look(x, y))[0]!;
+            await change('roof aside');
+            const lit = (await look(x, y))[0]!;
+            expect(lit).toBeGreaterThan(shaded + 25);
+            await change('roof back');
+            expect((await look(x, y))[0]).toBe(shaded);
+            await change('roof hidden');
+            expect((await look(x, y))[0]).toBe(lit);
+
+            const colours = async (): Promise<string> => {
+                let found = '';
+                for (let i = 0; i < 5; i++) {
+                    const [r, g, b] = (await look(x + (i - 4) * 20, y + 80)) as [number, number, number];
+                    found += r > 2 * g ? 'r' : g > 2 * r ? 'g' : Math.abs(r - b) < 40 ? '.' : '?';
+                }
+                return found;
+            };
+            expect(await colours()).toBe('rrrrr');
+            await change('reds');
+            expect(await colours()).toBe('.g..r');
+            const [r, g] = await look(x - 20, y + 40);
+            expect(r, 'the one that moved').toBeGreaterThan(2 * g!);
+            await page.close();
+        });
+
         it('keeps the places of 3D entities where the engine has them', async () => {
             const result = await page.evaluate(() => {
                 const { world } = app;

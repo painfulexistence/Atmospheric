@@ -272,8 +272,8 @@ class TerrainStreamingDemo : public Application {
                     },
                 // Instanced clouds: one MeshInstancerComponent per (tile, type) instead
                 // of a GameObject per tree/rock — the whole ring is a handful
-                // of commands, and BuildBatches folds every tile's cloud of the
-                // same mesh into a single instanced draw.
+                // of places in the render list, drawn with one instanced draw for each
+                // mesh and tile.
                 .entityMeshes = { _treeMesh, _rockMesh },
                 .entityRadiusTiles = 3,
                 // Streamed grass ring — cells build in as you sprint (GoT-style

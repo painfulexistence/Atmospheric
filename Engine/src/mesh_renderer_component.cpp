@@ -19,15 +19,20 @@ std::string MeshRendererComponent::GetName() const {
 }
 
 void MeshRendererComponent::OnAttach() {
-    if (GraphicsSubsystem::Get()) {
-        GraphicsSubsystem::Get()->RegisterMesh(this);
-    }
+    auto* graphics = GraphicsSubsystem::Get();
+    if (graphics && _item == RenderList::NONE)
+        _item = graphics->renderList.Add(gameObject->GetRow(), _mesh.id, _material.id);
 }
 
 void MeshRendererComponent::OnDetach() {
-    if (gameObject && gameObject->GetApp() && GraphicsSubsystem::Get()) {
-        GraphicsSubsystem::Get()->UnregisterMesh(this);
-    }
+    auto* graphics = GraphicsSubsystem::Get();
+    if (graphics && _item != RenderList::NONE) graphics->renderList.Remove(_item);
+    _item = RenderList::NONE;
+}
+
+void MeshRendererComponent::Update() {
+    auto* graphics = GraphicsSubsystem::Get();
+    if (graphics && _item != RenderList::NONE) graphics->renderList.Change(_item, _mesh.id, _material.id);
 }
 
 MeshHandle MeshRendererComponent::GetMesh() const {
@@ -36,6 +41,7 @@ MeshHandle MeshRendererComponent::GetMesh() const {
 
 void MeshRendererComponent::SetMesh(MeshHandle mesh) {
     _mesh = mesh;
+    Update();
 }
 
 Material* MeshRendererComponent::GetMaterial() const {
@@ -49,6 +55,7 @@ Material* MeshRendererComponent::GetMaterial() const {
 
 void MeshRendererComponent::SetMaterial(MaterialHandle material) {
     _material = material;
+    Update();
 }
 
 void MeshRendererComponent::DrawImGui() {

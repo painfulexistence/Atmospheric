@@ -6,39 +6,47 @@
 // ── ShadowPass ───────────────────────────────────────────────────────────────
 constexpr uint32_t SHADOW_DRAW_SLOT_STRIDE = 256;
 constexpr uint64_t SHADOW_FRAME_UNIFORM_SIZE = 64;// lightVP(64)
-constexpr uint64_t SHADOW_DRAW_UNIFORM_SIZE = 64;// model(64)
+
+// Where an instance is: one mat4 in the second vertex buffer.
+#define INSTANCE_WGSL                                                           \
+    "struct Instance {\n"                                                       \
+    "    @location(5) x: vec4<f32>, @location(6) y: vec4<f32>,\n"               \
+    "    @location(7) z: vec4<f32>, @location(8) w: vec4<f32>,\n"               \
+    "};\n"                                                                      \
+    "fn placeOf(instance: Instance) -> mat4x4<f32> {\n"                         \
+    "    return mat4x4<f32>(instance.x, instance.y, instance.z, instance.w);\n" \
+    "}\n"
 
 // Depth-only shadow-map write for the main directional light. Vertex layout
 // matches the Standard 56-byte mesh format used by ForwardOpaquePass; only
 // position is consumed. lightVP arrives pre-multiplied with the [-1,1]→[0,1]
 // depth fixup (WebGPU clips NDC z outside [0,1], unlike GL).
-static const char* SHADOW_WGSL = R"(
+static const char* SHADOW_WGSL = INSTANCE_WGSL R"(
 struct FrameUniforms { lightVP: mat4x4<f32> };
-struct DrawUniforms  { model:   mat4x4<f32> };
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(0) @binding(1) var<uniform> draw: DrawUniforms;
 
 @vertex
-fn vs(@location(0) aPos: vec3<f32>) -> @builtin(position) vec4<f32> {
-    return frame.lightVP * draw.model * vec4<f32>(aPos, 1.0);
+fn vs(@location(0) aPos: vec3<f32>, instance: Instance) -> @builtin(position) vec4<f32> {
+    return frame.lightVP * placeOf(instance) * vec4<f32>(aPos, 1.0);
 }
 )";
 
 // VAT-aware shadow depth: SHADOW_WGSL with the vertex displaced from the VAT
 // position texture (group 1, unfilterable rgba32float via textureLoad) so a VAT
-// caster's shadow matches its animation. The draw slot is widened by vatParams
+// caster's shadow matches its animation. The draw slot has vatParams
 // (x=vertCount y=frameCount z=time w=enabled).
-constexpr uint64_t SHADOW_VAT_DRAW_UNIFORM_SIZE = 80;// model(64) + vatParams(16)
+constexpr uint64_t SHADOW_VAT_DRAW_UNIFORM_SIZE = 16;// vatParams(16)
 
-static const char* SHADOW_VAT_WGSL = R"(
+static const char* SHADOW_VAT_WGSL = INSTANCE_WGSL R"(
 struct FrameUniforms { lightVP: mat4x4<f32> };
-struct DrawUniforms  { model: mat4x4<f32>, vatParams: vec4<f32> };
+struct DrawUniforms  { vatParams: vec4<f32> };
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<uniform> draw: DrawUniforms;
 @group(1) @binding(0) var vat_position_map: texture_2d<f32>;
 
 @vertex
-fn vs(@builtin(vertex_index) vid: u32, @location(0) aPos: vec3<f32>) -> @builtin(position) vec4<f32> {
+fn vs(@builtin(vertex_index) vid: u32, @location(0) aPos: vec3<f32>,
+      instance: Instance) -> @builtin(position) vec4<f32> {
     var localPos = aPos;
     let vcount  = i32(draw.vatParams.x);
     let fcount  = i32(draw.vatParams.y);
@@ -54,7 +62,7 @@ fn vs(@builtin(vertex_index) vid: u32, @location(0) aPos: vec3<f32>) -> @builtin
         let p1 = textureLoad(vat_position_map, vec2<i32>(col, f1), 0).xyz;
         localPos = mix(p0, p1, fr);
     }
-    return frame.lightVP * draw.model * vec4<f32>(localPos, 1.0);
+    return frame.lightVP * placeOf(instance) * vec4<f32>(localPos, 1.0);
 }
 )";
 
@@ -63,14 +71,14 @@ constexpr uint32_t FWD_DRAW_SLOT_STRIDE = 256;
 constexpr uint64_t FWD_FRAME_UNIFORM_SIZE =
     208;// viewProj(64) + lightVP(64) + cameraPos(16) + lightDir(16) + lightColor(16) + ambient(16) + clipPlane(16)
 constexpr uint64_t FWD_DRAW_UNIFORM_SIZE =
-    128;// model(64) + diffuse(16) + specular(16) + materialAmbient(16) + shininess+pad(16)
+    80;// PRIM: diffuse(16) + specular(16) + materialAmbient(16) + shininess+pad(16); TERRAIN: model(64) + params(16)
 
 // Simplified port of default_assets/shaders/color.vert + color.frag: a single
 // directional light and a base-color texture only (no normal/AO/roughness/
 // metallic maps) — see ForwardOpaquePass header comment. Mirrors VOXEL_WGSL's
 // frame/draw uniform split (voxel_chunk_pass.cpp). Shadowing samples the
 // directional shadow map written by ShadowPass (group 2) with 3x3 PCF.
-static const char* FORWARD_OPAQUE_WGSL = R"(
+static const char* FORWARD_OPAQUE_WGSL = INSTANCE_WGSL R"(
 struct FrameUniforms {
     viewProj:   mat4x4<f32>,
     lightVP:    mat4x4<f32>,
@@ -83,7 +91,6 @@ struct FrameUniforms {
     clipPlane:  vec4<f32>,
 };
 struct DrawUniforms {
-    model:           mat4x4<f32>,
     diffuse:         vec4<f32>,
     specular:        vec4<f32>,
     materialAmbient: vec4<f32>,
@@ -104,11 +111,13 @@ struct VSOut {
 };
 
 @vertex
-fn vs(@location(0) aPos: vec3<f32>, @location(1) aUV: vec2<f32>, @location(2) aNormal: vec3<f32>) -> VSOut {
+fn vs(@location(0) aPos: vec3<f32>, @location(1) aUV: vec2<f32>, @location(2) aNormal: vec3<f32>,
+      instance: Instance) -> VSOut {
     var out: VSOut;
-    let world = draw.model * vec4<f32>(aPos, 1.0);
+    let model = placeOf(instance);
+    let world = model * vec4<f32>(aPos, 1.0);
     out.worldPos = world.xyz;
-    let normalMat = mat3x3<f32>(draw.model[0].xyz, draw.model[1].xyz, draw.model[2].xyz);
+    let normalMat = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
     out.normal = normalMat * aNormal;
     out.uv = aUV;
     out.position = frame.viewProj * world;
@@ -215,7 +224,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
 // pipeline reuses group 0/1/2 (frame+draw uniforms, base map, shadow map) and
 // only adds group 3. Frames are blended in-shader (two textureLoads + mix)
 // since rgba32float can't be linearly filtered.
-static const char* VAT_WGSL = R"(
+static const char* VAT_WGSL = INSTANCE_WGSL R"(
 struct FrameUniforms {
     viewProj:   mat4x4<f32>,
     lightVP:    mat4x4<f32>,
@@ -226,7 +235,6 @@ struct FrameUniforms {
     clipPlane:  vec4<f32>,// matches FORWARD_OPAQUE_WGSL (208-byte frame uniform)
 };
 struct DrawUniforms {
-    model:           mat4x4<f32>,
     diffuse:         vec4<f32>,
     specular:        vec4<f32>,
     materialAmbient: vec4<f32>,
@@ -250,7 +258,8 @@ struct VSOut {
 
 @vertex
 fn vs(@builtin(vertex_index) vid: u32,
-      @location(0) aPos: vec3<f32>, @location(1) aUV: vec2<f32>, @location(2) aNormal: vec3<f32>) -> VSOut {
+      @location(0) aPos: vec3<f32>, @location(1) aUV: vec2<f32>, @location(2) aNormal: vec3<f32>,
+      instance: Instance) -> VSOut {
     var localPos  = aPos;
     var localNorm = aNormal;
 
@@ -273,9 +282,10 @@ fn vs(@builtin(vertex_index) vid: u32,
     }
 
     var out: VSOut;
-    let world = draw.model * vec4<f32>(localPos, 1.0);
+    let model = placeOf(instance);
+    let world = model * vec4<f32>(localPos, 1.0);
     out.worldPos = world.xyz;
-    let normalMat = mat3x3<f32>(draw.model[0].xyz, draw.model[1].xyz, draw.model[2].xyz);
+    let normalMat = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
     out.normal = normalMat * localNorm;
     out.uv = aUV;
     out.position = frame.viewProj * world;

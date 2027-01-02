@@ -6,6 +6,7 @@
 #include "light_component.hpp"
 #include "mesh.hpp"
 #include "mesh_renderer_component.hpp"
+#include "render_list.hpp"
 #include "render_target.hpp"
 #include "shader.hpp"
 #include "subsystem.hpp"
@@ -36,11 +37,10 @@ struct CameraData {
     glm::mat4 projectionMatrix;
 };
 
-// InstanceData moved to vertex.hpp (included above) so RenderCommand and
+// InstanceData moved to vertex.hpp (included above) so RenderList and
 // MeshInstancerComponent can reference it without depending on this subsystem header.
 
 class Renderer;
-
 class MeshRendererComponent;
 class MeshInstancerComponent;
 class CanvasDrawable;
@@ -59,9 +59,8 @@ public:
         return _instance;
     }
     std::vector<GLuint> canvasTextures;
-    std::vector<MeshRendererComponent*> renderables;
-    // Instanced clouds — each submits one span command covering all its
-    // instances, instead of one command per instance like `renderables`.
+    // What is drawn in the 3D world; MeshRendererComponent registers itself here.
+    RenderList renderList;
     std::vector<MeshInstancerComponent*> instancers;
     std::vector<CanvasDrawable*> canvasDrawables;
     std::vector<LightComponent*> directionalLights;
@@ -135,7 +134,6 @@ public:
     ShaderProgram* GetShaderByID(uint32_t id) const;
     MeshHandle GetMesh(const std::string& name) const;
 
-    MeshRendererComponent* RegisterMesh(MeshRendererComponent* mesh);
     MeshInstancerComponent* RegisterInstancer(MeshInstancerComponent* instancer);
     CameraComponent* RegisterCamera(CameraComponent* camera);
     LightComponent* RegisterLight(LightComponent* light);
@@ -144,7 +142,6 @@ public:
 
     void UnregisterCamera(CameraComponent* camera);
     void UnregisterLight(LightComponent* light);
-    void UnregisterMesh(MeshRendererComponent* mesh);
     void UnregisterInstancer(MeshInstancerComponent* instancer);
     void UnregisterCanvasDrawable(CanvasDrawable* drawable);
 

@@ -105,8 +105,12 @@ stage; effects over the world are `world.setPostProcess`.
 ## Speed
 
 The stage lives in the engine's memory, so nothing walks through it again in every frame: the engine looks only at what
-was changed, and keeps drawings on the graphics card. With everything on the move it takes the page half the time that
-PixiJS needs, or less; `test/browser/speed.test.ts` measures both.
+was changed, and keeps drawings on the graphics card. With everything on the move WebGL takes the page about 40 to 70 %
+of the time that PixiJS needs; WebGPU takes less for most things, and about as much when there are many textures or when
+many views come and go. `test/browser/speed.test.ts` measures both.
+
+The 3D world works the same way: 10,000 moving boxes take about as long as 10,000 moving sprites. Entities that share a
+mesh and a material are drawn together, so create each once and use it for all.
 
 - **When nothing has changed**, the ticker does not draw at all. So read the canvas only right after `app.render()`, or
   set `app.renderer.skipsSameFrames = false`. With an `app.world`, every frame is drawn.
@@ -130,6 +134,8 @@ These warn in the console once, throw an error that says so, or are not exported
 
 - **Styles for tags** in a text.
 - **Storage that a shader writes to**, and compute shaders.
+
+In `app.world`, **point lights** shine with WebGL only. WebGPU has the directional light and its shadows.
 
 One page can run one application per loaded module; `destroy` it before you start the next.
 

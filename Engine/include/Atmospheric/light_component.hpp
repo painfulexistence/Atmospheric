@@ -46,7 +46,9 @@ protected:
     glm::vec3 _position = glm::vec3(0.0f);
 };
 
-class LightComponent : public Component, public LightView {
+class LightComponent
+  : public Component
+  , public LightView {
 public:
     LightComponent(GameObject* gameObject, LightProps props);
 

@@ -9,8 +9,8 @@
 #include <BulletCollision/CollisionDispatch/btCollisionDispatcherMt.h>
 #include <BulletDynamics/ConstraintSolver/btSequentialImpulseConstraintSolverMt.h>
 #include <algorithm>
-#include <utility>
 #include <spdlog/spdlog.h>
+#include <utility>
 
 class RaycastCallback : public btCollisionWorld::ClosestRayResultCallback {
 private:

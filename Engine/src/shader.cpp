@@ -43,10 +43,6 @@ static std::string PreprocessShaderForWebGL(std::string src, ShaderType type) {
                 src = "precision highp float;\nprecision highp int;\n" + src;
             }
         }
-    } else if (type == ShaderType::Vertex) {
-        // Transform instanced matrix attribute to uniform for non-instanced WebGL 2.0 fallback
-        std::regex worldAttrRegex(R"(layout\s*\(\s*location\s*=\s*5\s*\)\s*in\s+mat4\s+World\s*;)");
-        src = std::regex_replace(src, worldAttrRegex, "uniform mat4 World;");
     }
     return src;
 }

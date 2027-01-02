@@ -35,27 +35,6 @@ class CameraView;
 class VoxelVolumeComponent;
 class VoxelWorld;
 
-struct RenderCommand {
-    MeshHandle mesh;
-    // Effective material for this draw. INVALID means "use the mesh's own
-    // material" (mesh->GetMaterial()) — the historical behavior — so submitters
-    // that don't override the material can leave it default. A valid handle
-    // (MeshRendererComponent's per-instance override, or a MeshInstancerComponent's shared
-    // material) now wins on the *main* render path, not only the ImGui/fallback
-    // path: sort key, batch key, and every draw loop resolve this field.
-    MaterialHandle material;
-    // Single-instance draws: the model matrix (used for depth sort and, when no
-    // instance span is attached, as the one instance). Instanced draws: the
-    // cloud anchor, used only for the depth sort key.
-    glm::mat4 transform;
-    // Optional instance span (a MeshInstancerComponent's whole cloud). Non-null →
-    // BuildBatches appends all `instanceCount` matrices to the batch instead of
-    // the lone `transform`. The pointed-to memory is owned by the submitter and
-    // must outlive the frame (same contract as the per-frame command queue).
-    const InstanceData* instances = nullptr;
-    uint32_t instanceCount = 0;
-};
-
 // Camera/target override consumed by the scene passes (Skybox, Sun,
 // VoxelChunk) so PlanarReflectionPass can re-render the world from a mirrored
 // camera into an offscreen RenderTarget. Renderer::viewOverride is null while
@@ -114,7 +93,7 @@ private:
     WGPUBindGroupLayout _uniformBGL = nullptr;
     WGPUBindGroup _uniformBG = nullptr;
     WGPUBuffer _frameUniformBuf = nullptr;// light-space viewProj
-    WGPUBuffer _drawUniformBuf = nullptr;// per-draw model, dynamic offset
+    WGPUBuffer _drawUniformBuf = nullptr;// per-draw vatParams, dynamic offset
     uint32_t _drawSlotCapacity = 0;
     // Directional shadow map. The view is published to Renderer each frame
     // for ForwardOpaquePass to sample; this pass owns both handles.
@@ -133,6 +112,20 @@ private:
     };
     std::unordered_map<uint32_t, CachedShadowVATBG> _vatBGCache;
 #endif
+
+private:
+    // What a shadow map was last drawn from: it is kept until that changes.
+    struct Drawn {
+        bool isValid = false;
+        uint32_t mapsBirth = 0;
+        uint64_t casters = 0;
+        glm::mat4 light{ 0.0f };
+
+        // True when it has to be drawn again.
+        bool Update(uint32_t mapsBirth, uint64_t casters, const glm::mat4& light);
+    };
+    Drawn _sun;
+    std::array<Drawn, MAX_OMNI_LIGHTS> _lamps;
 };
 
 // Renders MeshType::PRIM meshes from the opaque queue. Under WebGPU, TERRAIN
@@ -947,11 +940,11 @@ public:
     // frustum mostly overlaps the main one and always-on water would disable
     // culling permanently.
     // View-projection matrices of every auxiliary view rendered last frame
-    // (portal recursion levels + the water reflection). The submission side
-    // keeps any object visible in the main frustum OR any of these, so aux
-    // views see the whole scene without disabling frustum culling wholesale.
+    // (portal recursion levels + the water reflection). RenderList keeps any
+    // object visible in the main frustum OR any of these, so aux views see the
+    // whole scene without disabling frustum culling wholesale.
     // Empty when no aux views are active. One frame stale by construction
-    // (submission precedes the passes) — fine for slow-moving portals/water.
+    // (the list is made before the passes run) — fine for slow-moving portals/water.
     std::vector<glm::mat4> GetAuxViewProjs();
 
     std::vector<std::pair<std::string, float>> GetTimings() const {
@@ -972,29 +965,11 @@ public:
         }
     }
 
-    void SubmitCommand(const RenderCommand& cmd);
-    // For casters that failed the camera frustum test but survive the light
-    // frustum test. Kept out of opaque/transparent so main scene passes still
-    // skip them, but appended to the shadow caster set below.
-    void SubmitShadowOnlyCommand(const RenderCommand& cmd);
     void RenderFrame(GraphicsSubsystem* ctx, float dt);
 
     void BeginTransformFeedbackPass();
     void BindTransformFeedbackBuffer(GLuint bufferId, GLuint index = 0);
     void EndTransformFeedbackPass();
-
-    auto& GetOpaqueQueue() {
-        return _opaqueQueue;
-    }
-    auto& GetTransparentQueue() {
-        return _transparentQueue;
-    }
-    // Casters visible to the light but not to the camera. Not sorted (shadow
-    // pass has no visual order to preserve) and never drawn by the main scene
-    // passes — see SubmitShadowOnlyCommand.
-    auto& GetShadowOnlyQueue() {
-        return _shadowOnlyQueue;
-    }
 
     void SubmitUICommand(const BatchDrawCommand& cmd);
 
@@ -1081,6 +1056,8 @@ public:
             GLuint depthRT = 0;
         } gBuffer;
         GLuint shadowFBO = 0;
+        // Another number when the shadow maps are new ones, with nothing in them.
+        uint32_t shadowMapsBirth = 0;
         GLuint canvasVAO = 0, canvasVBO = 0;
         GLuint screenQuadVAO = 0;
         GLuint skyboxVAO = 0, skyboxVBO = 0;
@@ -1113,23 +1090,7 @@ public:
 #endif
     }
 
-    struct SortableCommand {
-        RenderCommand cmd;
-        uint64_t sortKey;
-    };
-
 private:
-    std::vector<RenderCommand> _commandList;
-
-    // Bucketed and sorted queues
-    std::vector<SortableCommand> _opaqueQueue;// scene, voxel chunks, skybox
-    std::vector<SortableCommand> _afterOpaqueQueue;// raymarching, GPU particles
-    std::vector<SortableCommand> _transparentQueue;// particles, world UI
-    std::vector<SortableCommand> _gizmoQueue;// world debug UI
-    // Off-screen shadow casters (see SubmitShadowOnlyCommand). Not bucketed
-    // by sort key — ShadowPass concatenates it after the opaque/transparent
-    // queues and BuildBatches handles the rest.
-    std::vector<SortableCommand> _shadowOnlyQueue;
     std::vector<BatchDrawCommand> _hudQueue;// HUD (RmlUi)
     std::vector<BatchDrawCommand> _canvasQueue;// immediate mode canvas (Lua)
 
@@ -1157,11 +1118,6 @@ private:
     uint32_t m_readbackPBOWidth = 0;
     uint32_t m_readbackPBOHeight = 0;
 
-    void SortAndBucket(const glm::vec3& cameraPos);
-    uint64_t CalculateSortKey(const RenderCommand& cmd, const glm::vec3& cameraPos);
-    void BucketCommands(const glm::vec3& cameraPos);
-    void SortOpaque();
-    void SortTransparent();
 
     std::unique_ptr<BatchRenderer2D> m_BatchRenderer;
 

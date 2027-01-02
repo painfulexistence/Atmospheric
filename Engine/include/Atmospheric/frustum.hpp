@@ -1,5 +1,6 @@
 #pragma once
-#include "globals.hpp"
+#include <array>
+#include <glm/glm.hpp>
 
 // Axis-aligned bounding box. The engine's single AABB type — used as the
 // culling primitive for meshes, instancer clouds, terrain tiles and voxel
@@ -62,12 +63,18 @@ class Frustum {
     // 6 planes packed as (nx, ny, nz, d) with unit-length normals, in the
     // order Left, Right, Bottom, Top, Near, Far. Normalized at construction
     // so tests reduce to a single dot4 (or dot3 + add).
-    glm::vec4 _planes[6];
+    std::array<glm::vec4, 6> _planes;
 
 public:
     // viewingMatrix = projection * view (column-major glm::mat4). Planes are
     // extracted via the Gribb-Hartmann row-sum method and normalized in place.
     Frustum(const glm::mat4& viewingMatrix);
+
+    bool operator==(const Frustum&) const = default;
+
+    const std::array<glm::vec4, 6>& GetPlanes() const {
+        return _planes;
+    }
 
     bool Intersects(glm::vec3 point) const;
 

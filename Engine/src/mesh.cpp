@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "gfx_factory.hpp"
 #include "graphics_subsystem.hpp"
+#include "instance_buffer.hpp"
 #include <cstddef>
 
 // Frustum culling (GraphicsSubsystem::Render) transforms this AABB to world
@@ -41,6 +42,11 @@ void PrintVertex(const Vertex& v) {
     );
 }
 
+static uint64_t NextRevision() {
+    static uint64_t revision = 0;
+    return ++revision;
+}
+
 Mesh::Mesh(MeshType type) : type(type) {
     // No GL context exists under the WebGPU backend — geometry lives in the
     // RenderMesh Buffer (GPUBuffer) instead; vao/vbo/ebo/ibo stay 0.
@@ -66,6 +72,30 @@ Mesh::~Mesh() {
     // _shape (unique_ptr<btCollisionShape>) frees itself here.
 }
 
+// The instance attributes of the bound vertex array, from the bound buffer.
+static void PointAtPlaces(uint32_t first) {
+    for (GLuint column = 0; column < 4; ++column) {
+        const size_t offset = first * sizeof(InstanceData) + column * sizeof(glm::vec4);
+        glVertexAttribPointer(5 + column, 4, GL_FLOAT, GL_FALSE, sizeof(InstanceData), reinterpret_cast<void*>(offset));
+        glEnableVertexAttribArray(5 + column);
+        glVertexAttribDivisor(5 + column, 1);
+    }
+}
+
+void Mesh::DrawInstances(const InstanceBuffer& places, uint32_t first, uint32_t count, GLenum primitive) {
+    glBindVertexArray(vao);
+    if (_placesSerial != places.GetSerial() || _firstPlace != first) {
+        glBindBuffer(GL_ARRAY_BUFFER, places.GetGL());
+        PointAtPlaces(first);
+        _placesSerial = places.GetSerial();
+        _firstPlace = first;
+    }
+    glDrawElementsInstanced(
+        primitive, static_cast<GLsizei>(triCount * 3), GL_UNSIGNED_SHORT, nullptr, static_cast<GLsizei>(count)
+    );
+    glBindVertexArray(0);
+}
+
 void Mesh::UploadSkinData(const std::vector<SkinVertex>& skin) {
     // GL/GLES/WebGL2 path only for now; WebGPU skinning is a future addition.
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU || skin.empty()) return;
@@ -87,6 +117,7 @@ void Mesh::UploadSkinData(const std::vector<SkinVertex>& skin) {
 
 // Terrain mesh initialization
 void Mesh::Initialize(const std::vector<Vertex>& verts) {
+    _revision = NextRevision();
     vertCount = verts.size();
     triCount = 0;
     if (_bounds.IsEmpty()) _bounds = ComputeMeshAABB(verts);
@@ -129,6 +160,7 @@ void Mesh::Initialize(const std::vector<Vertex>& verts) {
 }
 
 void Mesh::Initialize(const std::vector<Vertex>& verts, const std::vector<uint16_t>& tris) {
+    _revision = NextRevision();
     vertCount = verts.size();
     triCount = tris.size() / 3;
     if (_bounds.IsEmpty()) _bounds = ComputeMeshAABB(verts);
@@ -164,23 +196,12 @@ void Mesh::Initialize(const std::vector<Vertex>& verts, const std::vector<uint16
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
     glEnableVertexAttribArray(4);
-#if !defined(__EMSCRIPTEN__) && !defined(ANDROID) && !(defined(__APPLE__) && TARGET_OS_IOS)
+    // One instance where the mesh is, until DrawInstances() has others.
     glBindBuffer(GL_ARRAY_BUFFER, ibo);
     InstanceData dummyData{ glm::mat4(1.0f) };
-    glBufferData(GL_ARRAY_BUFFER, sizeof(InstanceData), &dummyData, GL_DYNAMIC_DRAW);
-    glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(glm::vec4), nullptr);
-    glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(glm::vec4), reinterpret_cast<void*>(4 * sizeof(float)));
-    glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(glm::vec4), reinterpret_cast<void*>(8 * sizeof(float)));
-    glVertexAttribPointer(8, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(glm::vec4), reinterpret_cast<void*>(12 * sizeof(float)));
-    glEnableVertexAttribArray(5);
-    glEnableVertexAttribArray(6);
-    glEnableVertexAttribArray(7);
-    glEnableVertexAttribArray(8);
-    glVertexAttribDivisor(5, 1);
-    glVertexAttribDivisor(6, 1);
-    glVertexAttribDivisor(7, 1);
-    glVertexAttribDivisor(8, 1);
-#endif
+    glBufferData(GL_ARRAY_BUFFER, sizeof(InstanceData), &dummyData, GL_STATIC_DRAW);
+    _placesSerial = 0;
+    PointAtPlaces(0);
 
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, tris.size() * sizeof(uint16_t), tris.data(), GL_STATIC_DRAW);
@@ -277,6 +298,7 @@ template<typename VertexType> void Mesh::UpdateDynamic(const std::vector<VertexT
         InitializeDynamic<VertexType>(primType);
     }
 
+    _revision = NextRevision();
     vertCount = verts.size();
     triCount = (primType == GL_TRIANGLES) ? verts.size() / 3 : 0;
 

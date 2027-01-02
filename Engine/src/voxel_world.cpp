@@ -119,7 +119,7 @@ void VoxelWorld::Update(float /*dt*/, const glm::vec3& cameraPos) {
     RebuildDirtyChunks();
 }
 
-void VoxelWorld::SubmitRenderCommands(Renderer* renderer, const glm::mat4& viewProj, const glm::vec3& cameraPos) {
+void VoxelWorld::Submit(GraphicsSubsystem* graphics, const glm::mat4& viewProj, const glm::vec3& cameraPos) {
     Frustum frustum(viewProj);
 
     // Auxiliary views (portal recursion levels, water reflection) re-render
@@ -127,10 +127,8 @@ void VoxelWorld::SubmitRenderCommands(Renderer* renderer, const glm::mat4& viewP
     // it's visible in the main frustum OR any aux frustum, rather than
     // submitting the whole streamed set whenever an aux view is active.
     std::vector<Frustum> auxFrusta;
-    if (renderer) {
-        for (const glm::mat4& vp : renderer->GetAuxViewProjs())
-            auxFrusta.emplace_back(vp);
-    }
+    for (const glm::mat4& vp : graphics->renderer->GetAuxViewProjs())
+        auxFrusta.emplace_back(vp);
 
     for (auto& [pos, chunk] : _chunkMap) {
         Mesh* mesh = chunk->GetMesh();
@@ -147,8 +145,7 @@ void VoxelWorld::SubmitRenderCommands(Renderer* renderer, const glm::mat4& viewP
         glm::vec3 wp = chunk->GetWorldPos();
         glm::mat4 model = glm::translate(glm::mat4(1.0f), wp);
 
-        RenderCommand cmd{ .mesh = chunk->GetMeshHandle(), .transform = model };
-        renderer->SubmitCommand(cmd);
+        graphics->renderList.Submit(chunk->GetMeshHandle().id, 0, wp, &model);
     }
 }
 

@@ -261,6 +261,7 @@ export class Entity extends EventEmitter<{ collide: [other: Entity]; destroyed: 
         this.object.setParent(value?.object ?? null);
     }
 
+    /** What it looks like. It has one mesh: another one takes its place. */
     addMesh(mesh: Mesh3D, material?: Material): this {
         this.object.addMesh(mesh.id, material?.id ?? 0);
         return this;

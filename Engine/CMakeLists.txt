@@ -176,6 +176,8 @@ set(SOURCES
     src/game_object.cpp
     src/transform_component.cpp
     src/transforms.cpp
+    src/render_list.cpp
+    src/instance_buffer.cpp
     src/rigidbody_component.cpp
     src/light_component.cpp
     src/camera_component.cpp

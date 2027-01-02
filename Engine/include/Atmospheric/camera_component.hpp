@@ -36,7 +36,11 @@ class CameraView {
 public:
     CameraView() = default;
     CameraView(
-        const glm::vec3& eye, const glm::vec3& direction, const glm::mat4& view, const glm::mat4& projection, bool isOrtho
+        const glm::vec3& eye,
+        const glm::vec3& direction,
+        const glm::mat4& view,
+        const glm::mat4& projection,
+        bool isOrtho
     )
       : _eye(eye), _direction(direction), _view(view), _projection(projection), _isOrthographic(isOrtho),
         _frustum(projection * view) {

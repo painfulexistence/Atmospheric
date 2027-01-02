@@ -1789,7 +1789,9 @@ void Application::EraseGameObjects(GameObject* top) {
         return a->GetSerial() < b->GetSerial();
     });
     const auto first = std::lower_bound(
-        _entities.begin(), _entities.end(), doomed.front()->GetSerial(),
+        _entities.begin(),
+        _entities.end(),
+        doomed.front()->GetSerial(),
         [](const std::unique_ptr<GameObject>& e, uint64_t serial) { return e->GetSerial() < serial; }
     );
     std::vector<std::unique_ptr<GameObject>> removed;
@@ -1843,7 +1845,6 @@ void Application::UnloadCurrentScene() {
     _graphics->directionalLights.clear();
     _graphics->pointLights.clear();
     _graphics->sunComponents.clear();
-    _graphics->renderables.clear();// MeshRendererComponent
     _graphics->canvasDrawables.clear();// SpriteComponent / Text2DComponent / ...
 
     _audio->StopAll();

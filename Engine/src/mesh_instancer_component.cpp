@@ -53,7 +53,7 @@ bool MeshInstancerComponent::_needsRebuild() const {
 
 void MeshInstancerComponent::_rebuild() {
     const glm::mat4 goTransform = gameObject ? gameObject->GetShownTransform() : glm::mat4(1.0f);
-    _worldInstances.resize(_props.localTransforms.size());
+    _places->data.resize(_props.localTransforms.size());
 
     // Prototype's local AABB. Empty (min == max) when the mesh has no computed
     // bounds; then we bound instance origins directly so the cloud still gets a
@@ -69,7 +69,7 @@ void MeshInstancerComponent::_rebuild() {
     bool any = false;
     for (size_t i = 0; i < _props.localTransforms.size(); ++i) {
         const glm::mat4 world = goTransform * _props.localTransforms[i];
-        _worldInstances[i].modelMatrix = world;
+        _places->data[i] = world;
         if (hasProtoBox) {
             const AABB wb = AABB::Transform(protoBox, world);
             mn = glm::min(mn, wb.min);
@@ -88,15 +88,15 @@ void MeshInstancerComponent::_rebuild() {
     }
 
     _cachedGoTransform = goTransform;
+    _places->Touch();
     _dirty = false;
 }
 
-const std::vector<InstanceData>& MeshInstancerComponent::WorldInstances() {
+RenderList::Cloud MeshInstancerComponent::GetCloud() {
     if (_needsRebuild()) _rebuild();
-    return _worldInstances;
-}
-
-const AABB& MeshInstancerComponent::CloudBounds() {
-    if (_needsRebuild()) _rebuild();
-    return _cloudBounds;
+    return { .mesh = _props.prototype.id,
+             .material = _props.material.id,
+             .places = _places,
+             .bounds = _cloudBounds,
+             .anchor = glm::vec3(_cachedGoTransform[3]) };
 }

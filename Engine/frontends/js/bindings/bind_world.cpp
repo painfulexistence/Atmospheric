@@ -19,8 +19,14 @@ static void SetParent(GameObject* go, GameObject* parent) {
 }
 
 static void AddMesh(GameObject* go, uint32_t mesh, uint32_t material) {
-    go->AddMesh(MeshHandle(mesh));
-    if (material != 0) go->GetComponent<MeshRendererComponent>()->SetMaterial(MaterialHandle(material));
+    auto* renderer = go->GetComponent<MeshRendererComponent>();
+    if (renderer) {
+        renderer->SetMesh(MeshHandle(mesh));
+    } else {
+        go->AddMesh(MeshHandle(mesh));
+        renderer = go->GetComponent<MeshRendererComponent>();
+    }
+    renderer->SetMaterial(MaterialHandle(material));
 }
 
 static LightComponent* AddLight(GameObject* go, val options) {
