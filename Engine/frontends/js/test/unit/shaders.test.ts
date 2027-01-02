@@ -115,7 +115,11 @@ describe('programs', () => {
             aLast: { location: 2, format: 'float32' },
         });
         const gl = GlProgram.from({
-            vertex: 'in vec2 aPosition;\nin highp vec3 aColor; in int aKind;\nout vec2 vUV;\nvoid main() {}',
+            vertex: `in vec2 aPosition; // in vec2 aNotThis;
+                /* in vec2 aNorThis;
+                */ in highp vec3 aColor; in int aKind;
+                out vec2 vUV;
+                void main() {} /* in vec2 aNorThat;`,
             fragment: 'void main() {}',
         });
         expect(Object.values(gl.inputs).map(({ format }) => format)).toEqual(['float32x2', 'float32x3', 'sint32']);

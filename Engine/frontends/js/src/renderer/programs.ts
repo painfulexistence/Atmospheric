@@ -7,7 +7,7 @@ export interface ShaderInput {
     format: VertexFormat;
 }
 
-const withoutComments = (source: string): string => source.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+const withoutComments = (source: string): string => source.replace(/\/\/.*/g, '').replace(/\/\*[\s\S]*?(?:\*\/|$)/g, '');
 
 /** The plainest format for a type of either language. */
 function formatOf(type: string): VertexFormat {
