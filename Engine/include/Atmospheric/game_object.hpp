@@ -1,13 +1,16 @@
 #pragma once
 #include "globals.hpp"
 #include <concepts>
+#include <functional>
 #include <map>
 #include <memory>
+#include <vector>
 
 class Application;
 class TransformComponent;
 
 class Component;
+class RigidbodyComponent;
 
 struct LightProps;
 struct CameraProps;
@@ -22,9 +25,6 @@ class Physics3DSubsystem;
 
 class GameObject {
 public:
-    GameObject* parent = nullptr;
-    bool isActive = true;
-
     GameObject(
         Application* app,
         glm::vec3 position = glm::vec3(0.0f),
@@ -32,6 +32,21 @@ public:
         glm::vec3 scale = glm::vec3(1.0f)
     );
     ~GameObject();
+
+    GameObject(const GameObject&) = delete;
+    GameObject& operator=(const GameObject&) = delete;
+
+    GameObject* GetParent() const {
+        return _parent;
+    }
+    // It keeps its place in the parent, and so moves in the world. Null for none.
+    void SetParent(GameObject* parent);
+    const std::vector<GameObject*>& GetChildren() const {
+        return _children;
+    }
+
+    bool IsActive() const;
+    void SetActive(bool value);
 
     template<std::derived_from<Component> T> [[nodiscard]] T* GetComponent() const {
         for (const auto& component : _components) {
@@ -99,12 +114,19 @@ public:
 
     glm::mat4 GetTransform() const;// World space
 
+    // The world transform as the frame that is being drawn has it. For drawing: the game
+    // may be changing the other one at the same time.
+    const glm::mat4& GetShownTransform() const;
+    bool IsShown() const;
+    // Counts up: an older object has a smaller one.
+    uint64_t GetSerial() const {
+        return _serial;
+    }
+    // Its row in Transforms.
+    uint32_t GetRow() const;
+
     glm::vec3 GetVelocity() const;
     void SetVelocity(glm::vec3 value);
-
-    void SetActive(bool value) {
-        isActive = value;
-    }
 
     void SetPhysicsActivated(bool value);
 
@@ -129,8 +151,14 @@ private:
     // std::map<std::string, Component*> _namedComponents;
     Application* _app = nullptr;
     TransformComponent* _transform = nullptr;
-    glm::vec3 _velocity = glm::vec3(0, 0, 0);
-    glm::vec3 _angularVelocity = glm::vec3(0, 0, 0);
-    bool _isTransformDirty = false;
+    uint64_t _serial;
+    GameObject* _parent = nullptr;
+    std::vector<GameObject*> _children;
+    RigidbodyComponent* _rigidbody = nullptr;// it says so itself, in OnAttach
     std::function<void(GameObject*)> _collisionCallback;
+
+    // Puts the rigidbody, if there is one, where the object is.
+    void MoveRigidbody();
+
+    friend class RigidbodyComponent;
 };

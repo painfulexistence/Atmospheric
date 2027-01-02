@@ -347,12 +347,14 @@ EMSCRIPTEN_BINDINGS(atmospheric_graphics) {
         .function("getEyePosition", &CameraComponent::GetEyePosition)
         .function("getEyeDirection", &CameraComponent::GetEyeDirection);
 
+    // The fields are those of its base, and embind wants to see them as its own.
+    const auto ofLight = []<typename T>(T LightView::* field) -> T LightComponent::* { return field; };
     emscripten::class_<LightComponent>("LightComponent")
-        .property("intensity", &LightComponent::intensity)
-        .property("ambient", &LightComponent::ambient)
-        .property("diffuse", &LightComponent::diffuse)
-        .property("specular", &LightComponent::specular)
-        .property("direction", &LightComponent::direction)
-        .property("castShadow", &LightComponent::castShadow)
-        .property("shadowDistance", &LightComponent::shadowDistance);
+        .property("intensity", ofLight(&LightView::intensity))
+        .property("ambient", ofLight(&LightView::ambient))
+        .property("diffuse", ofLight(&LightView::diffuse))
+        .property("specular", ofLight(&LightView::specular))
+        .property("direction", ofLight(&LightView::direction))
+        .property("castShadow", ofLight(&LightView::castShadow))
+        .property("shadowDistance", ofLight(&LightView::shadowDistance));
 }

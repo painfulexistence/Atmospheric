@@ -9,7 +9,7 @@ ShapeRendererComponent::ShapeRendererComponent(GameObject* gameObject, const Sha
 }
 
 void ShapeRendererComponent::Draw(BatchRenderer2D* renderer) {
-    glm::vec2 pos = gameObject->GetPosition();
+    glm::vec2 pos = gameObject->GetShownTransform()[3];
     // glm::vec2 scale = gameObject->GetScale(); // Should apply scale?
     // Rigidbody debug draw didn't apply scale because body has size.
     // Here we use props size. Transform matrix handles position?
@@ -47,7 +47,7 @@ void ShapeRendererComponent::Draw(BatchRenderer2D* renderer) {
             renderer->DrawRect(topLeft, size, _props.color, _props.thickness);
         }
     } else if (_props.type == ShapeType2D::Polygon) {
-        glm::mat4 transform = gameObject->GetObjectTransform();
+        glm::mat4 transform = gameObject->GetShownTransform();
         std::vector<glm::vec2> worldVerts;
         worldVerts.reserve(_props.vertices.size());
         for (const auto& v : _props.vertices) {
@@ -68,4 +68,5 @@ void ShapeRendererComponent::OnAttach() {
 }
 
 void ShapeRendererComponent::OnDetach() {
+    if (auto* graphics = GraphicsSubsystem::Get()) graphics->UnregisterCanvasDrawable(this);
 }

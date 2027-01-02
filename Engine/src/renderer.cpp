@@ -444,7 +444,7 @@ void Renderer::RenderFrame(GraphicsSubsystem* ctx, float dt) {
     AE_GL_PROBE(*this, "RenderFrame: after query iOS FBO");
 #endif
     frameTime += dt;
-    SortAndBucket(ctx->GetMainCamera()->GetEyePosition());
+    SortAndBucket(ctx->GetShownCamera()->GetEyePosition());
 
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
@@ -1029,7 +1029,7 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         // main_light.cast_shadow uniform) — the engine's default light has
         // castShadow=false, so scenes without an explicit shadow light must
         // render fully lit, not self-shadowed.
-        auto* light = ctx->GetMainLight();
+        auto* light = ctx->GetShownLight();
         const bool shadowsOn = light && light->castShadow;
         glm::mat4 lightVP;
         if (shadowsOn) {
@@ -1138,7 +1138,7 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
     // 1. Render shadow map for directional light
     glBindFramebuffer(GL_FRAMEBUFFER, renderer.gl.shadowFBO);
 
-    auto mainLight = ctx->GetMainLight();
+    auto mainLight = ctx->GetShownLight();
 
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, renderer.gl.uniShadowMaps[0], 0);
 #if defined(__EMSCRIPTEN__) || defined(ANDROID) || (defined(__APPLE__) && TARGET_OS_IOS)
@@ -1217,15 +1217,15 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
     glBindFramebuffer(GL_FRAMEBUFFER, renderer.gl.finalFBO);
 
     // 2. Render shadow maps for point lights
-    if (ctx->pointLights.size() == 0) {
+    if (ctx->GetShownPointLights().size() == 0) {
         return;
     }
 
     auto depthCubemapShader = ctx->GetShader("depth_cubemap");
     depthCubemapShader->Activate();
     int auxShadows = 0;
-    for (int i = 0; i < ctx->pointLights.size(); ++i) {
-        LightComponent* l = ctx->pointLights[i];
+    for (int i = 0; i < ctx->GetShownPointLights().size(); ++i) {
+        const LightView* l = &ctx->GetShownPointLights()[i];
         if (!l->castShadow) continue;
         if (auxShadows++ >= MAX_OMNI_LIGHTS) break;
 
@@ -1555,9 +1555,9 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
         if (gpuQueueCmds.empty()) return;
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
-        LightComponent* light = ctx->GetMainLight();
+        const LightView* light = ctx->GetShownLight();
 
         ResolvedView rv = ResolveView(renderer, camera);
         if (!_pipeline) {
@@ -1757,7 +1757,7 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
 #endif
     ZoneScopedN("ForwardOpaquePass");
     AE_GL_PROBE(renderer, "Opaque pass: entry");
-    ResolvedView rv = ResolveView(renderer, ctx->GetMainCamera());
+    ResolvedView rv = ResolveView(renderer, ctx->GetShownCamera());
     glViewport(0, 0, rv.target->GetWidth(), rv.target->GetHeight());
 
     glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLRenderTarget*>(rv.target)->GetNativeFBOID());
@@ -1775,7 +1775,7 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
     AE_GL_PROBE(renderer, "Opaque pass: after bind shadow maps");
     // Global static binding removed; textures are now dynamically bound per draw call
 
-    auto mainLight = ctx->GetMainLight();
+    auto mainLight = ctx->GetShownLight();
     glm::vec3 eyePos = rv.eye;
     glm::mat4 projectionView = rv.proj * rv.view;
 
@@ -2003,9 +2003,9 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             // pbr.frag sizes aux_lights[MAX_NUM_AUX_LIGHTS] at 6 — clamp both the
             // upload loop and the count so extra registered lights are dropped
             // instead of spamming missing-uniform lookups.
-            const int auxCount = std::min(static_cast<int>(ctx->pointLights.size()), 6);
+            const int auxCount = std::min(static_cast<int>(ctx->GetShownPointLights().size()), 6);
             for (int i = 0; i < auxCount; ++i) {
-                LightComponent* l = ctx->pointLights[i];
+                const LightView* l = &ctx->GetShownPointLights()[i];
                 meshShader->SetUniform(
                     std::string("aux_lights[") + std::to_string(i) + std::string("].position"), l->GetPosition()
                 );
@@ -2280,7 +2280,7 @@ void DeferredGeometryPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, C
         }
 
         geometryShader->SetUniform(
-            "ProjectionView", ctx->GetMainCamera()->GetProjectionMatrix() * ctx->GetMainCamera()->GetViewMatrix()
+            "ProjectionView", ctx->GetShownCamera()->GetProjectionMatrix() * ctx->GetShownCamera()->GetViewMatrix()
         );
 
         switch (mesh->type) {
@@ -2416,16 +2416,16 @@ void DeferredLightingPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, C
     glBindTexture(GL_TEXTURE_2D, renderer.gl.gBuffer.materialRT);
     lightingShader->SetUniform("gMaterial", 3);
 
-    auto mainLight = ctx->GetMainLight();
-    lightingShader->SetUniform("cam_pos", ctx->GetMainCamera()->GetEyePosition());
+    auto mainLight = ctx->GetShownLight();
+    lightingShader->SetUniform("cam_pos", ctx->GetShownCamera()->GetEyePosition());
     lightingShader->SetUniform("mainLight.direction", mainLight->direction);
     lightingShader->SetUniform("mainLight.ambient", mainLight->ambient);
     lightingShader->SetUniform("mainLight.diffuse", mainLight->diffuse);
     lightingShader->SetUniform("mainLight.specular", mainLight->specular);
     lightingShader->SetUniform("mainLight.intensity", mainLight->intensity);
 
-    for (int i = 0; i < ctx->pointLights.size(); ++i) {
-        LightComponent* l = ctx->pointLights[i];
+    for (int i = 0; i < ctx->GetShownPointLights().size(); ++i) {
+        const LightView* l = &ctx->GetShownPointLights()[i];
         std::string prefix = "pointLights[" + std::to_string(i) + "]";
         lightingShader->SetUniform(prefix + ".position", l->GetPosition());
         lightingShader->SetUniform(prefix + ".ambient", l->ambient);
@@ -2434,7 +2434,7 @@ void DeferredLightingPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, C
         lightingShader->SetUniform(prefix + ".attenuation", l->attenuation);
         lightingShader->SetUniform(prefix + ".intensity", l->intensity);
     }
-    lightingShader->SetUniform("pointLightCount", static_cast<int>(ctx->pointLights.size()));
+    lightingShader->SetUniform("pointLightCount", static_cast<int>(ctx->GetShownPointLights().size()));
 
     renderer.screenBuffer->Draw(enc, PrimitiveTopology::TriangleStrip);
 
@@ -2446,7 +2446,7 @@ void TransparentPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) return;
 #endif
     ZoneScopedN("TransparentPass");
-    auto& cam = *ctx->GetMainCamera();
+    auto& cam = *ctx->GetShownCamera();
     Atmospheric::CameraInfo camInfo = { .view = cam.GetViewMatrix(),
                                         .projection = cam.GetProjectionMatrix(),
                                         .position = cam.GetEyePosition() };
@@ -2536,7 +2536,7 @@ void ScreenSpaceGIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
     if (!gtaoEnabled && !ssgiEnabled) return;
     if (!ssgiEnabled) _ssgiPrevValid = false;// invalidate history while SSGI is off
 
-    CameraComponent* cam = ctx->GetMainCamera();
+    const CameraView* cam = ctx->GetShownCamera();
     if (!cam) return;
     RenderTarget* src = renderer.msaaResolveRT ? renderer.msaaResolveRT.get() : renderer.sceneRT.get();
     if (!src) return;
@@ -2717,13 +2717,13 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
         // Same layer filter as the GL path below: 3D-space drawables only.
         std::vector<CanvasDrawable*> worldDrawables;
         for (auto* drawable : ctx->canvasDrawables) {
-            if (!drawable->gameObject->isActive) continue;
+            if (!drawable->gameObject->IsShown()) continue;
             if ((int)drawable->GetLayer() < (int)CanvasLayer::LAYER_WORLD_2D) worldDrawables.push_back(drawable);
         }
         if (worldDrawables.empty()) return;
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
         // Mirrored camera + reflection RT while PlanarReflectionPass drives us.
         ResolvedView rv = ResolveView(renderer, camera);
@@ -2732,8 +2732,8 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
         glm::vec3 camPos = rv.eye;
         std::sort(worldDrawables.begin(), worldDrawables.end(), [&camPos](CanvasDrawable* a, CanvasDrawable* b) {
             if (a->GetLayer() != b->GetLayer()) return a->GetLayer() < b->GetLayer();
-            float distA = glm::length(a->gameObject->GetPosition() - camPos);
-            float distB = glm::length(b->gameObject->GetPosition() - camPos);
+            float distA = glm::length(glm::vec3(a->gameObject->GetShownTransform()[3]) - camPos);
+            float distB = glm::length(glm::vec3(b->gameObject->GetShownTransform()[3]) - camPos);
             return distA > distB;// Back to front
         });
 
@@ -2766,7 +2766,7 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
     // Filter all world-space drawables (3D layers only, below LAYER_WORLD_2D)
     std::vector<CanvasDrawable*> worldDrawables;
     for (auto* drawable : ctx->canvasDrawables) {
-        if (!drawable->gameObject->isActive) continue;
+        if (!drawable->gameObject->IsShown()) continue;
         if (static_cast<int>(drawable->GetLayer()) < static_cast<int>(CanvasLayer::LAYER_WORLD_2D)) {
             worldDrawables.push_back(drawable);
         }
@@ -2779,7 +2779,7 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
     // targets msaaResolveRT (post-resolve, so sprites go through bloom input),
     // which ResolveView's sceneRT default would not match — so pick the target
     // explicitly here.
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
     ResolvedView rv = ResolveView(renderer, camera);
     RenderTarget* target = renderer.viewOverride ? rv.target : renderer.msaaResolveRT.get();
@@ -2805,8 +2805,8 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
         if (a->GetLayer() != b->GetLayer()) {
             return a->GetLayer() < b->GetLayer();
         }
-        float distA = glm::length(a->gameObject->GetPosition() - camPos);
-        float distB = glm::length(b->gameObject->GetPosition() - camPos);
+        float distA = glm::length(glm::vec3(a->gameObject->GetShownTransform()[3]) - camPos);
+        float distB = glm::length(glm::vec3(b->gameObject->GetShownTransform()[3]) - camPos);
         return distA > distB;// Back to front
     });
 
@@ -2844,7 +2844,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         // Collect 2D drawables (same layer filter as the GL path below)
         std::vector<CanvasDrawable*> drawables2D;
         for (auto* drawable : ctx->canvasDrawables) {
-            if (!drawable->gameObject->isActive) continue;
+            if (!drawable->gameObject->IsShown()) continue;
             if (drawable->GetLayer() < CanvasLayer::LAYER_UI_BACK) drawables2D.push_back(drawable);
         }
         std::sort(drawables2D.begin(), drawables2D.end(), [](CanvasDrawable* a, CanvasDrawable* b) {
@@ -2857,7 +2857,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         // Determine viewProj the same way as the GL path: prefer camera's orthographic
         // matrix so that world-space sprite positions map correctly.
         glm::mat4 viewProj;
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (camera && camera->IsOrthographic()) {
             viewProj = camera->GetProjectionMatrix() * camera->GetViewMatrix();
         } else {
@@ -2903,7 +2903,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
 
     std::vector<CanvasDrawable*> drawables2D;
     for (auto* drawable : ctx->canvasDrawables) {
-        if (!drawable->gameObject->isActive) continue;
+        if (!drawable->gameObject->IsShown()) continue;
         if (drawable->GetLayer() < CanvasLayer::LAYER_UI_BACK) {
             drawables2D.push_back(drawable);
         }
@@ -2932,7 +2932,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
 #endif
 
     glm::mat4 worldViewProj;
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (camera && camera->IsOrthographic()) {
         // NOTES: by default, 2D sprites are rendered with a world space orthographic camera
         worldViewProj = camera->GetProjectionMatrix() * camera->GetViewMatrix();
@@ -2949,7 +2949,7 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         { static_cast<GLRenderTarget*>(renderer.msaaResolveRT.get())->GetNativeFBOID(), { width, height } }
     );
     for (auto drawable : drawables2D) {
-        if (!drawable->gameObject->isActive) continue;
+        if (!drawable->gameObject->IsShown()) continue;
         drawable->Draw(renderer.GetBatchRenderer());
     }
     for (const auto& cmd : renderer.GetCanvasQueue()) {
@@ -3123,7 +3123,7 @@ void Renderer::SubmitCanvasCommand(const BatchDrawCommand& cmd) {
 static std::vector<CanvasDrawable*> CollectUIDrawables(GraphicsSubsystem* ctx) {
     std::vector<CanvasDrawable*> out;
     for (auto* drawable : ctx->canvasDrawables) {
-        if (!drawable->gameObject->isActive) continue;
+        if (!drawable->gameObject->IsShown()) continue;
         if (drawable->GetLayer() >= CanvasLayer::LAYER_UI_BACK) out.push_back(drawable);
     }
     std::stable_sort(out.begin(), out.end(), [](CanvasDrawable* a, CanvasDrawable* b) {

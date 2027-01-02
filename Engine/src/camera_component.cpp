@@ -99,6 +99,10 @@ glm::mat4 CameraComponent::GetProjectionMatrix() {
     return _projectionMatrix;
 }
 
+CameraView CameraComponent::GetView() {
+    return { GetEyePosition(), GetEyeDirection(), GetViewMatrix(), _projectionMatrix, _isOrthographic };
+}
+
 // Exact bit compare — GetViewMatrix() returns identical bits when the
 // GameObject transform and yaw/pitch haven't changed, so a mismatch on any
 // element means the camera actually moved.

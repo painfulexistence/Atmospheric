@@ -5,9 +5,11 @@
 #include "job_system.hpp"
 #include "physics_debug_drawer.hpp"
 #include "rigidbody_component.hpp"
+#include "transforms.hpp"
 #include <BulletCollision/CollisionDispatch/btCollisionDispatcherMt.h>
 #include <BulletDynamics/ConstraintSolver/btSequentialImpulseConstraintSolverMt.h>
 #include <algorithm>
+#include <utility>
 #include <spdlog/spdlog.h>
 
 class RaycastCallback : public btCollisionWorld::ClosestRayResultCallback {
@@ -112,6 +114,18 @@ void Physics3DSubsystem::Process(float dt) {
 
     if (_debugUIEnabled) {
         _world->debugDrawWorld();// TODO: check if this cost performance when debug mode is NoDebug
+    }
+}
+
+void Physics3DSubsystem::MoveGameObjects() {
+    auto& transforms = Transforms::Get();
+    for (RigidbodyComponent* body : _impostors) {
+        if (body->IsKinematic()) continue;
+        GameObject* go = body->gameObject;
+        // A body does not go where the object's parent goes, so put it back.
+        const bool hasBeenTaken = go->GetParent() && transforms.HasMoved(go->GetRow());
+        if (!std::exchange(body->_motionState->hasMoved, false) && !hasBeenTaken) continue;
+        go->SyncObjectTransform(body->GetWorldTransform());
     }
 }
 

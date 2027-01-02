@@ -1,6 +1,7 @@
 #include "../js_application.hpp"
 #include "Atmospheric/mesh_renderer_component.hpp"
 #include "Atmospheric/physics_subsystem_3d.hpp"
+#include "Atmospheric/transforms.hpp"
 #include "bindings.hpp"
 
 using emscripten::val;
@@ -14,7 +15,7 @@ static void Destroy(GameObject* go) {
 }
 
 static void SetParent(GameObject* go, GameObject* parent) {
-    go->parent = parent;
+    go->SetParent(parent);
 }
 
 static void AddMesh(GameObject* go, uint32_t mesh, uint32_t material) {
@@ -81,6 +82,18 @@ static RigidbodyComponent* AddRigidbody(GameObject* go, val options) {
     return go->GetComponent<RigidbodyComponent>();
 }
 
+// Where JavaScript finds the place of an object: nine floats for position, rotation
+// and scale, and the state to note a change in (see transforms.hpp).
+static uintptr_t GetPlace(GameObject* go) {
+    return reinterpret_cast<uintptr_t>(Transforms::Get().GetPlace(go->GetRow()));
+}
+static uintptr_t GetTransformState(GameObject* go) {
+    return reinterpret_cast<uintptr_t>(Transforms::Get().GetState(go->GetRow()));
+}
+static uintptr_t GetTransformsChangedFlag() {
+    return reinterpret_cast<uintptr_t>(Transforms::Get().GetChangedFlag());
+}
+
 static glm::vec3 GetWorldPosition(GameObject* go) {
     return glm::vec3(go->GetTransform()[3]);
 }
@@ -139,10 +152,12 @@ EMSCRIPTEN_BINDINGS(atmospheric_world) {
         .property("rotation", &GameObject::GetRotation, &GameObject::SetRotation)
         .property("scale", &GameObject::GetScale, &GameObject::SetScale)
         .property("velocity", &GameObject::GetVelocity, &GameObject::SetVelocity)
-        .property("isActive", &GameObject::isActive)
+        .property("isActive", &GameObject::IsActive, &GameObject::SetActive)
         .function("setName", &GameObject::SetName)
         .function("setPhysicsActivated", &GameObject::SetPhysicsActivated)
         .function("getWorldPosition", &GetWorldPosition, allow_raw_pointers())
+        .function("getPlace", &GetPlace, allow_raw_pointers())
+        .function("getTransformState", &GetTransformState, allow_raw_pointers())
         .function("getAddress", &GetAddress, allow_raw_pointers())
         .function("setParent", &SetParent, allow_raw_pointers())
         .function("addMesh", &AddMesh, allow_raw_pointers())
@@ -153,6 +168,7 @@ EMSCRIPTEN_BINDINGS(atmospheric_world) {
 
     emscripten::function("spawn", &Spawn, allow_raw_pointers());
     emscripten::function("destroy", &Destroy, allow_raw_pointers());
+    emscripten::function("getTransformsChangedFlag", &GetTransformsChangedFlag);
     emscripten::function("takeCollisions", &TakeCollisions);
     emscripten::function("worldToScreen", &WorldToScreen);
     emscripten::function("screenToWorld", &ScreenToWorld);

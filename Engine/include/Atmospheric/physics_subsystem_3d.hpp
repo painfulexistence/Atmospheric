@@ -43,6 +43,8 @@ public:
     ~Physics3DSubsystem();
 
     void Init(Application* app) override;
+    // Puts the objects of bodies that have moved where the bodies are.
+    void MoveGameObjects();
     void Process(float dt) override;
     void DrawImGui(float dt) override;
     void Reset();

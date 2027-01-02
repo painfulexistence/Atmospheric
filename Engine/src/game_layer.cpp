@@ -30,7 +30,7 @@ void GameLayer::OnRender(float dt) {
 
     // Render the frame (executes all passes including UI)
     auto* graphics = GraphicsSubsystem::Get();
-    graphics->Render(graphics->GetMainCamera(), dt);
+    graphics->Render(dt);
     // Nevertheless, glFinish() can force the GPU process all the commands synchronously.
     // glFinish();
 }

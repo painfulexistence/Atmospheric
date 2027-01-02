@@ -85,7 +85,10 @@ public:
     void DrawImGui(float dt) override;
 
     void Reset();
-    void Render(CameraComponent* camera, float dt);
+    // Takes what the next Render() needs from the game, which neither changes nor asks
+    // the game for it while it draws.
+    void Publish();
+    void Render(float dt);
 
     void PushDebugLine(DebugVertex from, DebugVertex to) {
         debugLines.push_back(from);
@@ -98,6 +101,17 @@ public:
         for (auto* camera : cameras)
             if (camera != defaultCamera) return camera;
         return defaultCamera;
+    }
+
+    // The same for the renderer: as they were at the last Publish().
+    const CameraView* GetShownCamera() const {
+        return &_shownCamera;
+    }
+    const LightView* GetShownLight() const {
+        return &_shownLight;
+    }
+    const std::vector<LightView>& GetShownPointLights() const {
+        return _shownPointLights;
     }
 
     // Eye position of the view currently being rendered: the mirrored camera
@@ -218,6 +232,10 @@ private:
     std::vector<std::shared_ptr<RenderTarget>> _renderTargets;
     CameraComponent* defaultCamera = nullptr;
     LightComponent* defaultLight = nullptr;
+
+    CameraView _shownCamera;
+    LightView _shownLight{};
+    std::vector<LightView> _shownPointLights;
 
     std::unordered_map<uint32_t, std::unique_ptr<Buffer>> _renderMeshes;
     uint32_t _nextRenderMeshId = 0;

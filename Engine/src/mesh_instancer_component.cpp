@@ -36,7 +36,7 @@ void MeshInstancerComponent::UpdateTransform(size_t index, const glm::mat4& loca
     _dirty = true;
 }
 
-// Exact bit compare — GetTransform() returns identical bits while the object is
+// Exact bit compare — the transform has identical bits while the object is
 // stationary, so a mismatch means it actually moved and the cache is stale.
 static bool MatEqual(const glm::mat4& a, const glm::mat4& b) {
     for (int c = 0; c < 4; ++c)
@@ -47,12 +47,12 @@ static bool MatEqual(const glm::mat4& a, const glm::mat4& b) {
 
 bool MeshInstancerComponent::_needsRebuild() const {
     if (_dirty) return true;
-    glm::mat4 cur = gameObject ? gameObject->GetTransform() : glm::mat4(1.0f);
+    glm::mat4 cur = gameObject ? gameObject->GetShownTransform() : glm::mat4(1.0f);
     return !MatEqual(cur, _cachedGoTransform);
 }
 
 void MeshInstancerComponent::_rebuild() {
-    const glm::mat4 goTransform = gameObject ? gameObject->GetTransform() : glm::mat4(1.0f);
+    const glm::mat4 goTransform = gameObject ? gameObject->GetShownTransform() : glm::mat4(1.0f);
     _worldInstances.resize(_props.localTransforms.size());
 
     // Prototype's local AABB. Empty (min == max) when the mesh has no computed

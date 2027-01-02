@@ -301,6 +301,7 @@ void Application::ParseAutoCaptureEnv() {
         _autoCap.enabled = true;
     }
     readFloat("AE_CAPTURE_WARMUP", _autoCap.warmup);
+    readFloat("AE_CAPTURE_TIMESTEP", _autoCap.timestep);
 
     if (const char* o = std::getenv("AE_CAPTURE_OUTPUT")) {
         _autoCap.outputPath = o;
@@ -850,21 +851,37 @@ void Application::StartEmptyScene() {
     _sceneReady = true;
 }
 
+void Application::Publish() {
+    Transforms::Get().Publish();
+    _graphics->Publish();
+}
+
 void Application::RunFrame(float currTime, float deltaTime) {
-    FrameData currFrame = { GetClock(), currTime, deltaTime };
 #ifdef TRACY_ENABLE
     FrameMark;
 #endif
+    const auto runInTurn = [this](const FrameData& frame) {
+        Update(frame);
+        Publish();
+        Render(frame);
+        _clock++;
+    };
+    if (_autoCap.timestep > 0.0f) {
+        runInTurn({ GetClock(), GetWindowTime(), _autoCap.timestep });
+        return;
+    }
+
+    FrameData currFrame = { GetClock(), currTime, deltaTime };
 #if SINGLE_THREAD || (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
     // Single-threaded build or non-pthread web: update and render serially.
-    Update(currFrame);
-    Render(currFrame);
+    runInTurn(currFrame);
 #else
+    Publish();
     std::thread fork(&Application::Update, this, currFrame);
     Render(currFrame);
     fork.join();
-#endif
     _clock++;
+#endif
 }
 
 void Application::Run() {
@@ -1075,7 +1092,7 @@ static void ParseEntity(Application* app, const nlohmann::json& entityVal, GameO
     auto* go = app->CreateGameObject(position, rotation, scale);
     go->SetName(name);
     go->SetActive(active);
-    if (parent) go->parent = parent;
+    if (parent) go->SetParent(parent);
 
     if (entityVal.contains("components") && entityVal["components"].is_array()) {
         for (const auto& compVal : entityVal["components"]) {
@@ -1279,7 +1296,7 @@ void Application::InstantiateScene(const SceneBlueprint& bp) {
 
     auto* container = CreateGameObject();
     container->SetName(bp.name);
-    container->parent = GetDefaultGameObject();
+    container->SetParent(GetDefaultGameObject());
 
     for (const auto& eb : bp.entities)
         ParseEntity(this, eb.resolvedData, container);
@@ -1479,7 +1496,7 @@ GameObject* Application::Instantiate(const Prefab& prefab, GameObject* parent, c
         const std::string nodeName = node.name.empty() ? baseName : node.name;
         GameObject* go = CreateGameObject();
         go->SetName(nodeName);
-        if (p) go->parent = p;
+        if (p) go->SetParent(p);
         go->SetLocalTransform(node.transform);
 
         // Node (non-skinned) animations → an ActionTimelineComponent driving this
@@ -1506,7 +1523,7 @@ GameObject* Application::Instantiate(const Prefab& prefab, GameObject* parent, c
             GameObject* leaf = CreateGameObject();
             const std::string& mat = prefab.meshes[mi].material;
             leaf->SetName(mat.empty() ? fmt::format("{}#{}", nodeName, j) : mat);
-            leaf->parent = go;
+            leaf->SetParent(go);
 
             const int skin = prefab.meshes[mi].skinIndex;
             if (skin >= 0 && skin < static_cast<int>(skelHandles.size())) {
@@ -1745,31 +1762,12 @@ void Application::LoadEditorScene(const uint8_t* data, size_t len) {
 void Application::UnloadScene(const std::string& name) {
     if (!_defaultGameObject) return;
 
-    // Find the scene container (direct child of __root__ with this name).
-    GameObject* container = nullptr;
-    for (const auto& e : _entities) {
-        if (e.get() != _defaultGameObject && e->parent == _defaultGameObject && e->GetName() == name) {
-            container = e.get();
-            break;
-        }
-    }
-    if (!container) return;
-
-    // Collect the full subtree iteratively (no children list on GameObject).
-    std::unordered_set<GameObject*> toRemove;
-    std::vector<GameObject*> stack = { container };
-    while (!stack.empty()) {
-        auto* node = stack.back();
-        stack.pop_back();
-        toRemove.insert(node);
-        for (const auto& e : _entities) {
-            if (e->parent == node) stack.push_back(e.get());
-        }
-    }
-
-    // Erasing destroys the objects; each GameObject detaches its components
-    // (unregistering them from the graphics/physics servers) as it dies.
-    std::erase_if(_entities, [&toRemove](const std::unique_ptr<GameObject>& e) { return toRemove.contains(e.get()); });
+    // The scene container is a direct child of __root__ with this name.
+    const auto& scenes = _defaultGameObject->GetChildren();
+    const auto container =
+        std::find_if(scenes.begin(), scenes.end(), [&name](const GameObject* go) { return go->GetName() == name; });
+    if (container == scenes.end()) return;
+    EraseGameObjects(*container);
 
     // Free GPU/CPU assets that were first loaded by this scene.
     // Must come after GameObjects are deleted so no component holds a dangling ref.
@@ -1780,24 +1778,42 @@ void Application::UnloadScene(const std::string& name) {
     _console->Info(fmt::format("[Scene] Unloaded scene '{}'.", name));
 }
 
+void Application::EraseGameObjects(GameObject* top) {
+    std::vector<GameObject*> doomed = { top };
+    for (size_t i = 0; i < doomed.size(); ++i) {
+        const auto& children = doomed[i]->GetChildren();
+        doomed.insert(doomed.end(), children.begin(), children.end());
+    }
+    // _entities are in the order of their rows' birth, so each is quickly found.
+    std::sort(doomed.begin(), doomed.end(), [](const GameObject* a, const GameObject* b) {
+        return a->GetSerial() < b->GetSerial();
+    });
+    const auto first = std::lower_bound(
+        _entities.begin(), _entities.end(), doomed.front()->GetSerial(),
+        [](const std::unique_ptr<GameObject>& e, uint64_t serial) { return e->GetSerial() < serial; }
+    );
+    std::vector<std::unique_ptr<GameObject>> removed;
+    removed.reserve(doomed.size());
+    auto next = doomed.begin();
+    auto kept = first;
+    auto at = first;
+    for (; at != _entities.end() && next != doomed.end(); ++at) {
+        if (at->get() == *next) {
+            removed.push_back(std::move(*at));
+            ++next;
+        } else {
+            *kept++ = std::move(*at);
+        }
+    }
+    _entities.erase(std::move(at, _entities.end(), kept), _entities.end());
+    // Each of them detaches its components (unregistering them from the graphics and
+    // physics servers) as it dies here, when the list is in order again.
+}
+
 void Application::DestroyGameObject(GameObject* go) {
     if (!go) return;
 
-    // Collect `go` + its whole subtree (GameObject has no children list, so walk
-    // `_entities` by parent pointer, same as UnloadScene).
-    std::unordered_set<GameObject*> toRemove;
-    std::vector<GameObject*> stack = { go };
-    while (!stack.empty()) {
-        auto* node = stack.back();
-        stack.pop_back();
-        toRemove.insert(node);
-        for (const auto& e : _entities)
-            if (e->parent == node) stack.push_back(e.get());
-    }
-
-    // Erasing destroys the objects; each GameObject detaches its components
-    // (unregistering them from the graphics/physics servers) as it dies.
-    std::erase_if(_entities, [&toRemove](const std::unique_ptr<GameObject>& e) { return toRemove.contains(e.get()); });
+    EraseGameObjects(go);
 
     // Cameras/lights registered by the removed subtree may have been the mains.
     mainCamera = _graphics->GetMainCamera();
@@ -1809,9 +1825,8 @@ void Application::ClearScenes() {
     // Collect names of all direct children of __root__ first to avoid
     // iterator invalidation inside UnloadScene.
     std::vector<std::string> names;
-    for (const auto& e : _entities) {
-        if (e.get() != _defaultGameObject && e->parent == _defaultGameObject) names.push_back(e->GetName());
-    }
+    for (const auto* go : _defaultGameObject->GetChildren())
+        names.push_back(go->GetName());
     for (const auto& n : names)
         UnloadScene(n);
 }
@@ -1864,9 +1879,8 @@ void Application::AddScene(const std::string& json) {
 std::string Application::GetLoadedScenes() const {
     nlohmann::json arr = nlohmann::json::array();
     if (_defaultGameObject) {
-        for (const auto& e : _entities) {
-            if (e.get() != _defaultGameObject && e->parent == _defaultGameObject) arr.push_back(e->GetName());
-        }
+        for (const auto* go : _defaultGameObject->GetChildren())
+            arr.push_back(go->GetName());
     }
     return arr.dump();
 }
@@ -1943,12 +1957,7 @@ void Application::Update(const FrameData& props) {
 
     float time = GetWindowTime();
 
-    for (const auto& go : _entities) {
-        auto impostor = go->GetComponent<RigidbodyComponent>();
-        if (impostor == nullptr) continue;
-        if (impostor->IsKinematic()) continue;
-        go->SyncObjectTransform(impostor->GetWorldTransform());
-    }
+    _physics->MoveGameObjects();
 }
 
 void Application::Render(const FrameData& props) {
@@ -2081,6 +2090,7 @@ uint64_t Application::GetClock() {
 }
 
 float Application::GetWindowTime() {
+    if (_autoCap.timestep > 0.0f) return _autoCap.timestep * static_cast<float>(GetClock());
     if (!_window) return _headlessTime;
     return this->_window->GetTime();
 }

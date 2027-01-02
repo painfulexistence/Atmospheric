@@ -34,6 +34,27 @@ static btQuaternion ConvertToBtQuaternion(const glm::vec3& rotation) {
     return btQuaternion(q.x, q.y, q.z, q.w);
 }
 
+// Where an object is in the world, without its scale.
+static btTransform PlaceOf(const GameObject& gameObject) {
+    glm::vec3 position = gameObject.GetPosition();
+    btTransform place;
+    if (gameObject.GetParent()) {
+        const glm::mat4 world = gameObject.GetTransform();
+        position = glm::vec3(world[3]);
+        glm::mat3 turn(world);
+        for (int axis = 0; axis < 3; ++axis) {
+            const float length = glm::length(turn[axis]);
+            if (length > 0.0f) turn[axis] /= length;
+        }
+        const glm::quat rotation = glm::normalize(glm::quat_cast(turn));
+        place.setRotation(btQuaternion(rotation.x, rotation.y, rotation.z, rotation.w));
+    } else {
+        place.setRotation(ConvertToBtQuaternion(gameObject.GetRotation()));
+    }
+    place.setOrigin(btVector3(position.x, position.y, position.z));
+    return place;
+}
+
 // How hard a body is to spin follows from its shape; (1, 1, 1) is the fallback
 // for bodies without one. Static bodies (mass 0) never turn.
 static btVector3 GetLocalInertia(const RigidbodyProps& props) {
@@ -45,15 +66,7 @@ static btVector3 GetLocalInertia(const RigidbodyProps& props) {
 RigidbodyComponent::RigidbodyComponent(
     GameObject* gameObject, btCollisionShape* shape, float mass, glm::vec3 linearFactor, glm::vec3 angularFactor
 ) {
-    glm::vec3 position = gameObject->GetPosition();
-    glm::vec3 rotation = gameObject->GetRotation();
-
-    btTransform t;
-    t.setIdentity();
-    t.setOrigin(btVector3(position.x, position.y, position.z));
-    t.setRotation(ConvertToBtQuaternion(rotation));
-
-    _motionState = std::make_unique<btDefaultMotionState>(t);
+    _motionState = std::make_unique<MotionState>(PlaceOf(*gameObject));
     _rigidbody =
         std::make_unique<btRigidBody>(static_cast<btScalar>(mass), _motionState.get(), shape, btVector3(1, 1, 1));
     _rigidbody->setLinearFactor(btVector3(linearFactor.x, linearFactor.y, linearFactor.z));
@@ -67,15 +80,7 @@ RigidbodyComponent::RigidbodyComponent(
 };
 
 RigidbodyComponent::RigidbodyComponent(GameObject* gameObject, const RigidbodyProps& props) {
-    glm::vec3 position = gameObject->GetPosition();
-    glm::vec3 rotation = gameObject->GetRotation();
-
-    btTransform t;
-    t.setIdentity();
-    t.setOrigin(btVector3(position.x, position.y, position.z));
-    t.setRotation(ConvertToBtQuaternion(rotation));
-
-    _motionState = std::make_unique<btDefaultMotionState>(t);
+    _motionState = std::make_unique<MotionState>(PlaceOf(*gameObject));
     _rigidbody = std::make_unique<btRigidBody>(
         static_cast<btScalar>(props.mass), _motionState.get(), props.shape, GetLocalInertia(props)
     );
@@ -109,12 +114,14 @@ void RigidbodyComponent::DrawImGui() {
 }
 
 void RigidbodyComponent::OnAttach() {
+    gameObject->_rigidbody = this;
     if (Physics3DSubsystem::Get()) {
         Physics3DSubsystem::Get()->AddRigidbody(this);
     }
 }
 
 void RigidbodyComponent::OnDetach() {
+    if (gameObject->_rigidbody == this) gameObject->_rigidbody = nullptr;
     if (Physics3DSubsystem::Get()) {
         Physics3DSubsystem::Get()->RemoveRigidbody(this);
     }
@@ -141,6 +148,13 @@ void RigidbodyComponent::SetWorldTransform(const glm::vec3& position, const glm:
     t.setRotation(ConvertToBtQuaternion(rotation));
     _rigidbody->setWorldTransform(t);
     _rigidbody->getMotionState()->setWorldTransform(t);
+}
+
+void RigidbodyComponent::MoveToGameObject() {
+    const btTransform place = PlaceOf(*gameObject);
+    _rigidbody->setWorldTransform(place);
+    _motionState->setWorldTransform(place);
+    _motionState->hasMoved = false;
 }
 
 void RigidbodyComponent::WakeUp() {

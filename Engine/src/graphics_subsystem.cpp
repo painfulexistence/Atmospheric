@@ -31,8 +31,7 @@ GraphicsSubsystem* GraphicsSubsystem::_instance = nullptr;
 
 glm::vec3 GraphicsSubsystem::GetActiveEyePosition() const {
     if (renderer && renderer->viewOverride) return renderer->viewOverride->eyePos;
-    CameraComponent* cam = GetMainCamera();
-    return cam ? cam->GetEyePosition() : glm::vec3(0.0f);
+    return _shownCamera.GetEyePosition();
 }
 
 GraphicsSubsystem::GraphicsSubsystem() {
@@ -141,7 +140,15 @@ void GraphicsSubsystem::Process(float dt) {
 }
 
 // NOTES: this only fills in command buffers, rendering should be done by the renderer
-void GraphicsSubsystem::Render(CameraComponent* camera, float dt) {
+void GraphicsSubsystem::Publish() {
+    if (auto* camera = GetMainCamera()) _shownCamera = camera->GetView();
+    if (auto* light = GetMainLight()) _shownLight = light->GetView();
+    _shownPointLights.clear();
+    for (const auto* light : pointLights)
+        _shownPointLights.push_back(light->GetView());
+}
+
+void GraphicsSubsystem::Render(float dt) {
     ZoneScopedN("GraphicsSubsystem::Render");
 
     // NOTE: this function is backend-agnostic — command submission is a CPU
@@ -149,12 +156,7 @@ void GraphicsSubsystem::Render(CameraComponent* camera, float dt) {
     // flow. (An early-return stub for WebGPU used to live here from before
     // RenderFrame had a WebGPU path; it silently skipped all rendering.)
 
-    if (!camera) {
-        camera = defaultCamera;
-        if (!camera) return;
-    }
-
-    const Frustum& frustum = camera->GetViewFrustum();
+    const Frustum& frustum = _shownCamera.GetViewFrustum();
 
     // Auxiliary views (portal recursion levels, water reflection) re-render
     // this frame's queues from other viewpoints. Rather than disabling culling
@@ -172,10 +174,7 @@ void GraphicsSubsystem::Render(CameraComponent* camera, float dt) {
     // considered — point/spot casters aren't in the shadow path today.
     std::optional<Frustum> lightFrustum;
     if (renderer) {
-        LightComponent* mainLight = GetMainLight();
-        if (mainLight && mainLight->castShadow) {
-            lightFrustum.emplace(mainLight->GetProjectionMatrix(0) * mainLight->GetViewMatrix());
-        }
+        if (_shownLight.castShadow) lightFrustum.emplace(_shownLight.GetProjectionViewMatrix(0));
     }
 
     // Submit render commands
@@ -183,7 +182,7 @@ void GraphicsSubsystem::Render(CameraComponent* camera, float dt) {
     int culledCount = 0;
     for (auto r : renderables) {
         totalCount++;
-        if (!r->gameObject->isActive) continue;
+        if (!r->gameObject->IsShown()) continue;
 
         MeshHandle meshHandle = r->GetMesh();
         if (!meshHandle.IsValid()) continue;
@@ -191,7 +190,7 @@ void GraphicsSubsystem::Render(CameraComponent* camera, float dt) {
         if (!mesh) continue;
 
         // Frustum Culling
-        const auto& transform = r->gameObject->GetTransform();
+        const auto& transform = r->gameObject->GetShownTransform();
 
         // Portal surfaces are never frustum-culled: PortalPass needs the
         // partner's draw (for its transform) even when that partner is behind
@@ -237,7 +236,7 @@ void GraphicsSubsystem::Render(CameraComponent* camera, float dt) {
     // RenderCommand::instances's lifetime contract.
     for (auto* inst : instancers) {
         totalCount++;
-        if (!inst->gameObject || !inst->gameObject->isActive) continue;
+        if (!inst->gameObject || !inst->gameObject->IsShown()) continue;
         if (inst->InstanceCount() == 0) continue;
         if (!inst->GetMesh().IsValid()) continue;
 
@@ -247,7 +246,7 @@ void GraphicsSubsystem::Render(CameraComponent* camera, float dt) {
             .material = inst->GetMaterialHandle(),
             // Anchor for the depth sort key — the GameObject origin. Per-instance
             // transforms travel in the span below.
-            .transform = inst->gameObject->GetTransform(),
+            .transform = inst->gameObject->GetShownTransform(),
             .instances = worldInstances.data(),
             .instanceCount = static_cast<uint32_t>(worldInstances.size()),
         };

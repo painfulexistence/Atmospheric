@@ -85,10 +85,16 @@ void LightComponent::OnDetach() {
 }
 
 glm::vec3 LightComponent::GetPosition() const {
-    return gameObject->GetPosition();
+    return glm::vec3(gameObject->GetTransform()[3]);
 }
 
-glm::mat4 LightComponent::GetProjectionMatrix(int cascadedIndex) {
+LightView LightComponent::GetView() const {
+    LightComponent now = *this;
+    now._position = GetPosition();
+    return now;
+}
+
+glm::mat4 LightView::GetProjectionMatrix(int cascadedIndex) const {
     if (type == LightType::Directional) {
         // The view looks at the light's position from shadowDistance away, so the
         // position is in the middle of the depth range, as it is of the sides.
@@ -102,7 +108,7 @@ glm::mat4 LightComponent::GetProjectionMatrix(int cascadedIndex) {
     }
 }
 
-glm::mat4 LightComponent::GetViewMatrix(GLenum facing) {
+glm::mat4 LightView::GetViewMatrix(GLenum facing) const {
     auto pos = GetPosition();
     if (type == LightType::Directional) {
         // NOTES:
@@ -117,6 +123,6 @@ glm::mat4 LightComponent::GetViewMatrix(GLenum facing) {
     }
 }
 
-glm::mat4 LightComponent::GetProjectionViewMatrix(int cascadedIndex, GLenum facing) {
+glm::mat4 LightView::GetProjectionViewMatrix(int cascadedIndex, GLenum facing) const {
     return GetProjectionMatrix(cascadedIndex) * GetViewMatrix(facing);
 }

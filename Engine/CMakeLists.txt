@@ -175,6 +175,7 @@ set(SOURCES
     src/console_subsystem.cpp
     src/game_object.cpp
     src/transform_component.cpp
+    src/transforms.cpp
     src/rigidbody_component.cpp
     src/light_component.cpp
     src/camera_component.cpp

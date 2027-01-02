@@ -45,6 +45,8 @@ public:
 
     glm::mat4 GetWorldTransform();
     void SetWorldTransform(const glm::vec3& position, const glm::vec3& rotation);
+    // Puts the body where its object is, without moving it there through the world.
+    void MoveToGameObject();
 
     void WakeUp();
     void Sleep();
@@ -72,10 +74,19 @@ public:
     bool IsKinematic() const;
 
 private:
+    // Notes that Bullet has moved the body; for the ones at rest there is nothing to do.
+    struct MotionState : btDefaultMotionState {
+        using btDefaultMotionState::btDefaultMotionState;
+        bool hasMoved = false;
+        void setWorldTransform(const btTransform& transform) override {
+            btDefaultMotionState::setWorldTransform(transform);
+            hasMoved = true;
+        }
+    };
     // The component owns its Bullet objects; btRigidBody does not delete its
     // motion state, so we hold that separately. OnDetach removes the body
     // from the world before either is destroyed.
-    std::unique_ptr<btDefaultMotionState> _motionState;
+    std::unique_ptr<MotionState> _motionState;
     std::unique_ptr<btRigidBody> _rigidbody;
     friend class Physics3DSubsystem;
 };

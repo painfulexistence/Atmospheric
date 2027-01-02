@@ -247,6 +247,48 @@ for (const { backend, isolated, build } of setups) {
             await clear();
         });
 
+        it('keeps the places of 3D entities where the engine has them', async () => {
+            const result = await page.evaluate(() => {
+                const { world } = app;
+                const round = (v: number[]): number[] => v.map((n) => Math.round(n * 1000) / 1000 + 0);
+                const parent = world.spawn({ position: [10, 0, 0], rotation: [0, Math.PI / 2, 0], scale: 2 });
+                const child = world.spawn({ position: [0, 0, 1], parent });
+                const first = round(child.worldPosition);
+                parent.x += 5;
+                child.z = 2;
+                child.rotation = [0.1, 0.2, 0.3];
+                child.scale = [1, 2, 3];
+                const second = round(child.worldPosition);
+                const kept = [round(child.position), round(child.rotation), round(child.scale)];
+                child.parent = null;
+                const freed = [round(child.position), round(child.worldPosition)];
+                // A body under a parent starts where it is seen, and falls from there.
+                const body = world.spawn({ position: [0, 3, 0], parent }).addRigidbody({ shape: 'sphere', radius: 0.5, mass: 1 });
+                const start = round(body.worldPosition);
+                for (let i = 0; i < 30; i++) {
+                    app.renderer._pendingTime = 1 / 60;
+                    app.render();
+                }
+                const end = round(body.worldPosition);
+                body.position = [0, 3, 0];
+                const back = round(body.worldPosition);
+                for (const entity of [child, parent]) entity.destroy();
+                app.render();
+                return { first, second, kept, freed, start, fell: start[1]! - end[1]! > 0.5, beside: [end[0], end[2]], back };
+            });
+            expect(result).toEqual({
+                first: [12, 0, 0],
+                second: [19, 0, 0],
+                kept: [[0, 0, 2], [0.1, 0.2, 0.3], [1, 2, 3]],
+                freed: [[0, 0, 2], [0, 0, 2]],
+                start: [15, 6, 0],
+                fell: true,
+                beside: [15, 0],
+                back: [15, 6, 0],
+            });
+            await clear();
+        });
+
         it('knows which keys are held, and leaves typing alone', async () => {
             const held = (): Promise<boolean> =>
                 page.evaluate(() => {

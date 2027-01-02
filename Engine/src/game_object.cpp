@@ -7,8 +7,11 @@
 #include "sprite_component.hpp"
 #include "transform_component.hpp"
 #include <algorithm>
+#include <atomic>
 
 GameObject::GameObject(Application* app, glm::vec3 position, glm::vec3 rotation, glm::vec3 scale) : _app(app) {
+    static std::atomic<uint64_t> births = 0;
+    _serial = births++;
     _transform = new TransformComponent(this, position, rotation, scale);
     AddComponent(_transform);
 }
@@ -20,6 +23,42 @@ GameObject::~GameObject() {
     for (auto it = _components.rbegin(); it != _components.rend(); ++it) {
         (*it)->OnDetach();
     }
+    for (GameObject* child : _children)
+        child->_parent = nullptr;// Transforms::Remove does the same for their rows
+    if (_parent) std::erase(_parent->_children, this);
+}
+
+void GameObject::SetParent(GameObject* parent) {
+    if (parent == _parent) return;
+    if (_parent) std::erase(_parent->_children, this);
+    _parent = parent;
+    if (parent) parent->_children.push_back(this);
+    Transforms::Get().SetParent(GetRow(), parent ? parent->GetRow() : Transforms::NONE);
+    MoveRigidbody();
+}
+
+uint32_t GameObject::GetRow() const {
+    return _transform->GetRow();
+}
+
+bool GameObject::IsActive() const {
+    return Transforms::Get().IsActive(GetRow());
+}
+
+void GameObject::SetActive(bool value) {
+    Transforms::Get().SetActive(GetRow(), value);
+}
+
+const glm::mat4& GameObject::GetShownTransform() const {
+    return Transforms::Get().Shown(GetRow());
+}
+
+bool GameObject::IsShown() const {
+    return Transforms::Get().IsShown(GetRow());
+}
+
+void GameObject::MoveRigidbody() {
+    if (_rigidbody) _rigidbody->MoveToGameObject();
 }
 
 void GameObject::AddComponent(Component* component) {
@@ -50,7 +89,7 @@ void GameObject::RemoveComponent(Component* component) {
 // }
 
 void GameObject::Tick(float dt) {
-    if (!isActive) return;
+    if (!IsActive()) return;
     for (const auto& component : _components) {
         if (component->CanTick()) {
             component->OnTick(dt);
@@ -59,7 +98,7 @@ void GameObject::Tick(float dt) {
 }
 
 void GameObject::PhysicsTick(float dt) {
-    if (!isActive) return;
+    if (!IsActive()) return;
     for (const auto& component : _components) {
         if (component->CanPhysicsTick()) {
             component->OnPhysicsTick(dt);
@@ -139,6 +178,7 @@ glm::mat4 GameObject::GetLocalTransform() const {
 
 void GameObject::SetLocalTransform(const glm::mat4& xform) {
     _transform->SetLocalTransform(xform);
+    MoveRigidbody();
 }
 
 glm::mat4 GameObject::GetObjectTransform() const {
@@ -147,9 +187,7 @@ glm::mat4 GameObject::GetObjectTransform() const {
 
 void GameObject::SetObjectTransform(const glm::mat4& xform) {
     _transform->SetWorldTransform(xform);
-
-    auto* rb = GetComponent<RigidbodyComponent>();
-    if (rb) rb->SetWorldTransform(_transform->GetPosition(), _transform->GetRotation());
+    MoveRigidbody();
 }
 
 void GameObject::SyncObjectTransform(const glm::mat4& xform) {
@@ -162,9 +200,7 @@ glm::vec3 GameObject::GetPosition() const {
 
 void GameObject::SetPosition(glm::vec3 value) {
     _transform->SetPosition(value);
-
-    auto* rb = GetComponent<RigidbodyComponent>();
-    if (rb) rb->SetWorldTransform(_transform->GetPosition(), _transform->GetRotation());
+    MoveRigidbody();
 }
 
 glm::vec3 GameObject::GetRotation() const {
@@ -173,9 +209,7 @@ glm::vec3 GameObject::GetRotation() const {
 
 void GameObject::SetRotation(glm::vec3 value) {
     _transform->SetRotation(value);
-
-    auto* rb = GetComponent<RigidbodyComponent>();
-    if (rb) rb->SetWorldTransform(_transform->GetPosition(), _transform->GetRotation());
+    MoveRigidbody();
 }
 
 glm::vec3 GameObject::GetEulerAngles() const {
@@ -184,9 +218,7 @@ glm::vec3 GameObject::GetEulerAngles() const {
 
 void GameObject::SetEulerAngles(glm::vec3 degrees) {
     _transform->SetEulerAngles(degrees);
-
-    auto* rb = GetComponent<RigidbodyComponent>();
-    if (rb) rb->SetWorldTransform(_transform->GetPosition(), _transform->GetRotation());
+    MoveRigidbody();
 }
 
 glm::vec3 GameObject::GetScale() const {
@@ -202,27 +234,24 @@ glm::mat4 GameObject::GetTransform() const {
 }
 
 glm::vec3 GameObject::GetVelocity() const {
-    auto* rb = GetComponent<RigidbodyComponent>();
-    if (rb == nullptr) throw std::runtime_error("RigidbodyComponent not found");
+    if (_rigidbody == nullptr) throw std::runtime_error("RigidbodyComponent not found");
 
-    return rb->GetLinearVelocity();
+    return _rigidbody->GetLinearVelocity();
 }
 
 void GameObject::SetVelocity(glm::vec3 value) {
-    auto* rb = GetComponent<RigidbodyComponent>();
-    if (rb == nullptr) throw std::runtime_error("RigidbodyComponent not found");
+    if (_rigidbody == nullptr) throw std::runtime_error("RigidbodyComponent not found");
 
-    rb->SetLinearVelocity(value);
+    _rigidbody->SetLinearVelocity(value);
 }
 
 void GameObject::SetPhysicsActivated(bool value) {
-    auto* rb = GetComponent<RigidbodyComponent>();
-    if (rb == nullptr) return;
+    if (_rigidbody == nullptr) return;
 
     if (value) {
-        rb->WakeUp();
+        _rigidbody->WakeUp();
     } else {
-        rb->Sleep();
+        _rigidbody->Sleep();
     }
 }
 

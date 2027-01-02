@@ -50,7 +50,7 @@ void VoxelWorld::Init(Application* app, int seed, GameObject* root, MaterialHand
     // Sun
     GameObject* sunGO = app->CreateGameObject(glm::vec3(0));
     sunGO->SetName("Sun");
-    sunGO->parent = _root;
+    sunGO->SetParent(_root);
     sunGO->AddComponent(new LightComponent(
         sunGO,
         LightProps{
@@ -272,7 +272,7 @@ VoxelChunkComponent* VoxelWorld::AcquireSlot(glm::ivec3 pos) {
     glm::vec3 worldPos = glm::vec3(pos) * static_cast<float>(VoxelChunkComponent::SIZE);
     GameObject* go = _app->CreateGameObject(worldPos);
     go->SetName("VoxelChunk_" + std::to_string(pos.x) + "_" + std::to_string(pos.y) + "_" + std::to_string(pos.z));
-    go->parent = _root;
+    go->SetParent(_root);
     auto* comp = new VoxelChunkComponent(go, _gfx, pos, _voxelMaterial);
     go->AddComponent(comp);
     return comp;

@@ -48,6 +48,10 @@ export interface EngineObject {
     setName(name: string): void;
     setPhysicsActivated(on: boolean): void;
     getWorldPosition(): Vec3;
+    /** The address of nine floats: position, rotation and scale. */
+    getPlace(): number;
+    /** The address of the byte to note a change of them in. */
+    getTransformState(): number;
     getAddress(): number;
     setParent(parent: EngineObject | null): void;
     addMesh(mesh: number, material: number): void;
@@ -157,6 +161,7 @@ export interface EngineModule {
 
     spawn(position: Vec3, rotation: Vec3, scale: Vec3): EngineObject;
     destroy(object: EngineObject): void;
+    getTransformsChangedFlag(): number;
     takeCollisions(report: (object: number, other: number) => void): void;
     worldToScreen(point: Vec3): Vec3;
     screenToWorld(point: Vec3): Vec3;

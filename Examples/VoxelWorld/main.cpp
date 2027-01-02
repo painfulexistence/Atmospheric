@@ -59,7 +59,7 @@ class VoxelWorldApp : public Application {
         const float waterExt = ((2 * VoxelWorld::VIEW_X + 1) * VoxelChunkComponent::SIZE) * 2.0f;
         _waterGO = CreateGameObject(glm::vec3(0.0f, kWaterLine + 0.05f, 0.0f));
         _waterGO->SetName("VoxelWater");
-        _waterGO->parent = worldObj;
+        _waterGO->SetParent(worldObj);
         _waterGO->AddComponent<WaterComponent>(WaterProps{
             .width = waterExt,
             .depth = waterExt,

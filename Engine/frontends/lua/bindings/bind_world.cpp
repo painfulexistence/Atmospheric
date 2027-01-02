@@ -50,7 +50,7 @@ void BindWorldAPI(sol::state& lua, LuaApplication* app) {
         "name",
         sol::property(&GameObject::GetName, &GameObject::SetName),
         "isActive",
-        &GameObject::isActive,
+        sol::property(&GameObject::IsActive, &GameObject::SetActive),
 
         // Transform methods
         "getTransform",

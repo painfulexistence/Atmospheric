@@ -82,7 +82,7 @@ void PortalPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         v.seenThisFrame = false;
     }
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
     if (!renderer.sceneRT) return;
 
@@ -336,7 +336,7 @@ WGPUBindGroup PortalPass::_getOrCreateSurfTexBG(WGPUTexture tex) {
 void PortalPass::DrawPortalSurfaces(
     GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc, int sampleLevel, const Material* exclude
 ) {
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
 
     // Anything to draw?

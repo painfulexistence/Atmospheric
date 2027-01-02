@@ -36,7 +36,7 @@ static void DrawScreenQuadVAO(GLuint vao) {
 // camera matrices and destination target through this instead of reading the
 // main camera / sceneRT directly. Declared in renderer.hpp so ForwardOpaquePass
 // / WorldCanvasPass (renderer.cpp) resolve the view identically.
-ResolvedView ResolveView(const Renderer& renderer, CameraComponent* camera) {
+ResolvedView ResolveView(const Renderer& renderer, const CameraView* camera) {
     if (const RenderViewOverride* ov = renderer.viewOverride) {
         return { ov->view,      ov->proj,    ov->eyePos, ov->target ? ov->target : renderer.sceneRT.get(),
                  ov->clipPlane, ov->flipCull };
@@ -107,9 +107,9 @@ void SunPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
-        LightComponent* light = ctx->GetMainLight();
+        const LightView* light = ctx->GetShownLight();
         SunComponent* sun = ctx->GetMainSun();
         if (!sun) return;
 
@@ -192,9 +192,9 @@ void SunPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder
     ShaderProgram* shader = AssetManager::Get().GetShader("sun");
     if (!shader) return;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
-    LightComponent* light = ctx->GetMainLight();
+    const LightView* light = ctx->GetShownLight();
     SunComponent* sun = ctx->GetMainSun();
     if (!sun) return;
 
@@ -327,7 +327,7 @@ void SkyboxPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
 
         ResolvedView rv = ResolveView(renderer, camera);
@@ -364,7 +364,7 @@ void SkyboxPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
     ShaderProgram* shader = AssetManager::Get().GetShader("skybox");
     if (!shader) return;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
 
     ResolvedView rv = ResolveView(renderer, camera);
@@ -502,9 +502,9 @@ void VoxelChunkPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Command
         if (gpuQueueCmds.empty()) return;
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
-        LightComponent* light = ctx->GetMainLight();
+        const LightView* light = ctx->GetShownLight();
 
         ResolvedView rv = ResolveView(renderer, camera);
         if (!_pipeline) {
@@ -594,9 +594,9 @@ void VoxelChunkPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Command
     ShaderProgram* shader = AssetManager::Get().GetShader("voxel");
     if (!shader) return;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
-    LightComponent* light = ctx->GetMainLight();
+    const LightView* light = ctx->GetShownLight();
 
     ResolvedView rv = ResolveView(renderer, camera);
     glViewport(0, 0, rv.target->GetWidth(), rv.target->GetHeight());
@@ -832,9 +832,9 @@ void WaterPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncod
         if (queue.empty()) return;
         if (!renderer.sceneRT) return;
 
-        CameraComponent* camera = ctx->GetMainCamera();
+        const CameraView* camera = ctx->GetShownCamera();
         if (!camera) return;
-        LightComponent* light = ctx->GetMainLight();
+        const LightView* light = ctx->GetShownLight();
 
         // Auxiliary views (portal recursion) drive us via viewOverride: render
         // into the aux RT, reflection off (it was computed for the main camera).
@@ -963,9 +963,9 @@ void WaterPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncod
     ShaderProgram* shader = AssetManager::Get().GetShader("water");
     if (!shader) return;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
-    LightComponent* light = ctx->GetMainLight();
+    const LightView* light = ctx->GetShownLight();
 
     // Auxiliary views (portal recursion) drive us via viewOverride: render into
     // the aux RT with reflection off (it was computed for the main camera). The
@@ -1091,7 +1091,7 @@ PlanarReflectionPass::~PlanarReflectionPass() = default;
 void PlanarReflectionPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
     _active = false;
 
-    CameraComponent* camera = ctx->GetMainCamera();
+    const CameraView* camera = ctx->GetShownCamera();
     if (!camera) return;
 
     // Find the first draw whose material opts in; its transform defines the

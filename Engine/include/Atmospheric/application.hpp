@@ -79,6 +79,9 @@ struct AutoCaptureConfig {
     Mode mode = Mode::Video;
     float warmup = 3.0f;
     float duration = 10.0f;
+    // Above 0, every frame is this many seconds after the one before it, however long
+    // it took, and is updated and then drawn: the same run gives the same pictures.
+    float timestep = 0.0f;
     std::string outputPath = "output/capture.mp4";
 };
 
@@ -289,7 +292,8 @@ private:
     std::string _lastLoadedScene;
     bool _sceneReady = false;
     // Sole owner of all game objects; observers hold raw GameObject*.
-    std::vector<std::unique_ptr<GameObject>> _entities;
+    std::vector<std::unique_ptr<GameObject>> _entities;// oldest first
+    void EraseGameObjects(GameObject* top);// and all below it
     EntityID _nextEntityID = 0;
     GameObject* _defaultGameObject = nullptr;
 
@@ -301,6 +305,8 @@ private:
 #endif
 
     void RunFrame(float currTime, float deltaTime);
+    // Hands over to Render() what Update() has changed, while neither is running.
+    void Publish();
     void Update(const FrameData& frame);
     void Render(
         const FrameData& frame

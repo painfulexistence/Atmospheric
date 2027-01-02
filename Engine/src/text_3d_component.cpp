@@ -34,7 +34,7 @@ void Text3DComponent::DrawImGui() {
 
 void Text3DComponent::OnTick(float dt) {
     if (_text.empty()) return;
-    if (!gameObject->isActive) return;
+    if (!gameObject->IsActive()) return;
 
     auto* graphics = GraphicsSubsystem::Get();
     if (!graphics) return;

@@ -31,7 +31,7 @@ using PixelReadbackCallback = std::function<void(const GpuImageData&)>;
 class GraphicsSubsystem;
 class ShaderProgram;
 class Renderer;
-class CameraComponent;
+class CameraView;
 class VoxelVolumeComponent;
 class VoxelWorld;
 
@@ -84,7 +84,7 @@ struct ResolvedView {
     bool flipCull;
 };
 
-ResolvedView ResolveView(const Renderer& renderer, CameraComponent* camera);
+ResolvedView ResolveView(const Renderer& renderer, const CameraView* camera);
 
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
 #include "gpu_canvas_pass.hpp"

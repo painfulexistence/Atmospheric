@@ -104,6 +104,14 @@ export interface RaycastHit {
 
 const rgb = (color: ColorSource): Vec3 => new Color(color).toRgbArray() as Vec3;
 
+// The numbers of a place, and what to note when they are written to: transforms.hpp.
+const POSITION = 0;
+const ROTATION = 3;
+const SCALE = 6;
+const MOVED = 1;
+const TURNED = 2;
+const UNREAD = 4;
+
 /** Something in the 3D world: a place, and whatever is put there. */
 export class Entity extends EventEmitter<{ collide: [other: Entity]; destroyed: [entity: Entity] }> {
     name: string;
@@ -115,16 +123,22 @@ export class Entity extends EventEmitter<{ collide: [other: Entity]; destroyed: 
     private _parent: Entity | null = null;
     private readonly handle: EngineObject;
     private reports = false;
+    /** Where the engine has its place, in floats, and what it notes changes in. */
+    private readonly place: number;
+    private readonly state: number;
 
     /** @internal Entities come from `world.spawn()`. */
     constructor(
         private readonly world: World,
+        private readonly engine: EngineModule,
         handle: EngineObject,
         name: string,
     ) {
         super();
         this.handle = handle;
         this.name = name;
+        this.place = handle.getPlace() >>> 2;
+        this.state = handle.getTransformState();
     }
 
     private get object(): EngineObject {
@@ -132,24 +146,59 @@ export class Entity extends EventEmitter<{ collide: [other: Entity]; destroyed: 
         return this.handle;
     }
 
+    /** Three numbers of its place, as they are in the engine's memory. */
+    private read(first: number): Vec3 {
+        const { HEAPF32: floats } = this.engine;
+        const at = this.place + first;
+        return [floats[at]!, floats[at + 1]!, floats[at + 2]!];
+    }
+
+    private write(first: number, [x, y, z]: Vec3, change: number): void {
+        const { HEAPF32: floats } = this.engine;
+        const at = this.place + first;
+        floats[at] = x;
+        floats[at + 1] = y;
+        floats[at + 2] = z;
+        this.note(change);
+    }
+
+    private note(change: number): void {
+        const { HEAPU8: bytes } = this.engine;
+        bytes[this.state]! |= change;
+        bytes[this.world._changedFlag] = 1;
+    }
+
+    /** The position is the engine's to set where a rigidbody has to go along. */
+    private get isHeld(): boolean {
+        return this.destroyed || this.rigidbody !== null;
+    }
+
     // Arrays are copies: assign a new one, or change one axis with x, y and z.
     get position(): Vec3 {
-        return this.object.position;
+        return this.destroyed ? this.object.position : this.read(POSITION);
     }
     set position(value: Vec3) {
-        this.object.position = value;
+        if (this.isHeld) this.object.position = value;
+        else this.write(POSITION, value, MOVED);
     }
     get rotation(): Vec3 {
-        return this.object.rotation;
+        // After a rigidbody has turned it, the engine has yet to work the angles out.
+        return this.destroyed || this.isUnread ? this.object.rotation : this.read(ROTATION);
     }
     set rotation(value: Vec3) {
-        this.object.rotation = value;
+        if (this.isHeld || this.isUnread) this.object.rotation = value;
+        else this.write(ROTATION, value, TURNED);
     }
     get scale(): Vec3 {
-        return this.object.scale;
+        return this.destroyed ? this.object.scale : this.read(SCALE);
     }
     set scale(value: Vec3 | number) {
-        this.object.scale = typeof value === 'number' ? [value, value, value] : value;
+        const size: Vec3 = typeof value === 'number' ? [value, value, value] : value;
+        if (this.isHeld || this.isUnread) this.object.scale = size;
+        else this.write(SCALE, size, TURNED);
+    }
+    private get isUnread(): boolean {
+        return (this.engine.HEAPU8[this.state]! & UNREAD) !== 0;
     }
     get velocity(): Vec3 {
         return this.object.velocity;
@@ -163,25 +212,35 @@ export class Entity extends EventEmitter<{ collide: [other: Entity]; destroyed: 
     }
 
     get x(): number {
-        return this.position[0];
+        return this.axis(0);
     }
     set x(value: number) {
-        const [, y, z] = this.position;
-        this.position = [value, y, z];
+        this.setAxis(0, value);
     }
     get y(): number {
-        return this.position[1];
+        return this.axis(1);
     }
     set y(value: number) {
-        const [x, , z] = this.position;
-        this.position = [x, value, z];
+        this.setAxis(1, value);
     }
     get z(): number {
-        return this.position[2];
+        return this.axis(2);
     }
     set z(value: number) {
-        const [x, y] = this.position;
-        this.position = [x, y, value];
+        this.setAxis(2, value);
+    }
+    private axis(axis: number): number {
+        return this.destroyed ? this.position[axis]! : this.engine.HEAPF32[this.place + axis]!;
+    }
+    private setAxis(axis: number, value: number): void {
+        if (this.isHeld) {
+            const position = this.position;
+            position[axis] = value;
+            this.position = position;
+        } else {
+            this.engine.HEAPF32[this.place + axis] = value;
+            this.note(MOVED);
+        }
     }
 
     get visible(): boolean {
@@ -256,12 +315,15 @@ export class Entity extends EventEmitter<{ collide: [other: Entity]; destroyed: 
 export class World {
     private readonly entities = new Map<number, Entity>();
     private enabled = false;
+    /** @internal Where the engine is told that any entity has changed. */
+    readonly _changedFlag: number;
 
     constructor(
         private readonly engine: EngineModule,
         private readonly renderer: Renderer,
     ) {
         engine.setSceneEnabled(false);
+        this._changedFlag = engine.getTransformsChangedFlag();
     }
 
     /** Whether the world is drawn. Turns on by itself with the first entity. */
@@ -279,7 +341,7 @@ export class World {
         const size: Vec3 = typeof scale === 'number' ? [scale, scale, scale] : scale;
         const handle = this.engine.spawn(position, rotation, size);
         if (name) handle.setName(name);
-        const entity = new Entity(this, handle, name);
+        const entity = new Entity(this, this.engine, handle, name);
         this.entities.set(handle.getAddress(), entity);
         if (options.parent) entity.parent = options.parent;
         return entity;
