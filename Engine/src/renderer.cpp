@@ -508,6 +508,47 @@ void Renderer::RenderUIOnly(GraphicsSubsystem* ctx, CommandEncoder* enc) {
     _renderGraph->GetPass<UIPass>()->Execute(ctx, *this, enc);
 }
 
+void Renderer::DrawCanvas(const std::function<void(BatchRenderer2D*)>& draw) {
+    BatchRenderer2D* batch = GetBatchRenderer();
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
+        batch->StartBatch();
+        draw(batch);
+        batch->SetBlendMode(BlendMode::Alpha);
+        const auto commands = batch->DrainToCommands();
+        GPUCommandEncoder encoder;
+        encoder.encoder = wgpuDeviceCreateCommandEncoder(GfxFactory::GetWebGPUDevice(), nullptr);
+        m_GPUCanvasPass->Render(
+            &encoder,
+            { .open = [] { return false; }, .close = [] {} },
+            glm::mat4(1.0f),
+            commands,
+            batch->GetShaders(),
+            /*depthTest=*/false,
+            /*toSwapchain=*/true,
+            sceneRT ? static_cast<uint32_t>(sceneRT->GetNumSamples()) : 1u
+        );
+        WGPUCommandBuffer buffer = wgpuCommandEncoderFinish(encoder.encoder, nullptr);
+        wgpuQueueSubmit(GfxFactory::GetWebGPUQueue(), 1, &buffer);
+        wgpuCommandBufferRelease(buffer);
+        wgpuCommandEncoderRelease(encoder.encoder);
+        return;
+    }
+#endif
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+#if !defined(__EMSCRIPTEN__) && !defined(ANDROID) && !(defined(__APPLE__) && TARGET_OS_IOS)
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+#endif
+    const auto size = Window::Get()->GetPhysicalSize();
+    batch->BeginBatch(glm::mat4(1.0f), { gl.finalFBO, { size.width, size.height } });
+    draw(batch);
+    batch->SetBlendMode(BlendMode::Alpha);
+    batch->EndBatch();
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
+}
+
 void Renderer::CheckFramebufferStatus(const std::string& prefix) {
     auto status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (status != GL_FRAMEBUFFER_COMPLETE) {
@@ -2656,6 +2697,17 @@ void ScreenSpaceGIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
 }
 
 // WorldCanvasPass: World sprites with depth testing
+#if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+static GPUCanvasPass::Output PassOn(RenderTarget* target, CommandEncoder* enc) {
+    return { .open =
+                 [=] {
+                     target->Begin(enc);
+                     return true;
+                 },
+             .close = [=] { target->End(); } };
+}
+#endif
+
 void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
     if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
@@ -2696,16 +2748,16 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
 
         // Render into the already-open target pass (depth-tested, read-only)
         // so world sprites are occluded by — but never occlude — 3D geometry.
-        rv.target->Begin(enc);
         gpuPass->Render(
             enc,
+            PassOn(rv.target, enc),
             viewProj,
             allCommands,
+            br->GetShaders(),
             /*depthTest=*/true,
             /*toSwapchain=*/false,
             (uint32_t)rv.target->GetNumSamples()
         );
-        rv.target->End();
         return;
     }
 #endif
@@ -2758,7 +2810,10 @@ void WorldCanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comman
         return distA > distB;// Back to front
     });
 
-    renderer.GetBatchRenderer()->BeginBatch(viewProj);
+    renderer.GetBatchRenderer()->BeginBatch(
+        viewProj,
+        { static_cast<GLRenderTarget*>(target)->GetNativeFBOID(), { target->GetWidth(), target->GetHeight() } }
+    );
     for (auto* drawable : worldDrawables) {
         drawable->Draw(renderer.GetBatchRenderer());
     }
@@ -2830,16 +2885,16 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         // Record into the shared per-frame encoder/render pass on sceneRT —
         // PostProcessPass is the sole pass that later writes sceneRT to the
         // swapchain, so we must not touch the swapchain or present here.
-        renderer.sceneRT->Begin(enc);
         gpuPass->Render(
             enc,
+            PassOn(renderer.sceneRT.get(), enc),
             viewProj,
             allCommands,
+            renderer.GetBatchRenderer()->GetShaders(),
             /*depthTest=*/false,
             /*toSwapchain=*/false,
             (uint32_t)renderer.sceneRT->GetNumSamples()
         );
-        renderer.sceneRT->End();
         return;
     }
 #endif
@@ -2887,7 +2942,10 @@ void CanvasPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         worldViewProj = glm::ortho(0.0f, static_cast<float>(winW), static_cast<float>(winH), 0.0f, -1.0f, 1.0f);
     }
 
-    renderer.GetBatchRenderer()->BeginBatch(worldViewProj);
+    renderer.GetBatchRenderer()->BeginBatch(
+        worldViewProj,
+        { static_cast<GLRenderTarget*>(renderer.msaaResolveRT.get())->GetNativeFBOID(), { width, height } }
+    );
     for (auto drawable : drawables2D) {
         if (!drawable->gameObject->isActive) continue;
         drawable->Draw(renderer.GetBatchRenderer());
@@ -3116,29 +3174,37 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
         // sceneRT to the swapchain — record onto the swapchain view directly
         // (Load, not Clear, so the resolved frame underneath is preserved).
         auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
-        WGPURenderPassColorAttachment ca{};
-        ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;// required for non-3D attachments
-        ca.view = swapchainView;
-        ca.loadOp = WGPULoadOp_Load;
-        ca.storeOp = WGPUStoreOp_Store;
-        WGPURenderPassDescriptor rpDesc{};
-        rpDesc.colorAttachmentCount = 1;
-        rpDesc.colorAttachments = &ca;
-        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(gpuEnc->encoder, &rpDesc);
-        gpuEnc->pass = pass;
-
+        const GPUCanvasPass::Output output{
+            .open =
+                [&] {
+                    WGPURenderPassColorAttachment ca{};
+                    ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;// required for non-3D attachments
+                    ca.view = swapchainView;
+                    ca.loadOp = WGPULoadOp_Load;
+                    ca.storeOp = WGPUStoreOp_Store;
+                    WGPURenderPassDescriptor rpDesc{};
+                    rpDesc.colorAttachmentCount = 1;
+                    rpDesc.colorAttachments = &ca;
+                    gpuEnc->pass = wgpuCommandEncoderBeginRenderPass(gpuEnc->encoder, &rpDesc);
+                    return true;
+                },
+            .close =
+                [&] {
+                    wgpuRenderPassEncoderEnd(gpuEnc->pass);
+                    wgpuRenderPassEncoderRelease(gpuEnc->pass);
+                    gpuEnc->pass = nullptr;
+                },
+        };
         gpuPass->Render(
             enc,
+            output,
             projection,
             allCommands,
+            br->GetShaders(),
             /*depthTest=*/false,
             /*toSwapchain=*/true,
             renderer.sceneRT ? (uint32_t)renderer.sceneRT->GetNumSamples() : 1u
         );
-
-        wgpuRenderPassEncoderEnd(pass);
-        wgpuRenderPassEncoderRelease(pass);
-        gpuEnc->pass = nullptr;
         wgpuTextureViewRelease(swapchainView);
         return;
     }
@@ -3164,7 +3230,8 @@ void UIPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder*
     glViewport(0, 0, Window::Get()->GetPhysicalSize().width, Window::Get()->GetPhysicalSize().height);
     glm::mat4 projection = glm::ortho(0.0f, width, height, 0.0f, -1.0f, 1.0f);
 
-    batchRenderer->BeginBatch(projection);
+    const auto physicalSize = Window::Get()->GetPhysicalSize();
+    batchRenderer->BeginBatch(projection, { renderer.gl.finalFBO, { physicalSize.width, physicalSize.height } });
 
     for (auto* drawable : CollectUIDrawables(ctx))
         drawable->Draw(batchRenderer);

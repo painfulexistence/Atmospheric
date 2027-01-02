@@ -5,8 +5,13 @@ import { Bounds } from '../maths/Bounds.js';
 import { Matrix } from '../maths/Matrix.js';
 import { ObservablePoint, Point, type PointData } from '../maths/Point.js';
 import type { Rectangle } from '../maths/shapes.js';
+import type { Filter } from '../filters/Filter.js';
+import { MaskFilter } from '../filters/MaskFilter.js';
 import type { DisplayList } from '../renderer/DisplayList.js';
-import { uid, warnOnce } from '../utils.js';
+import { RenderTexture } from '../textures/RenderTexture.js';
+import type { ScaleMode } from '../textures/TextureStyle.js';
+import { uid } from '../utils.js';
+import type { Sprite } from './Sprite.js';
 
 export type BlendMode = 'inherit' | 'normal' | 'add' | 'multiply' | 'screen' | 'none' | (string & {});
 export type EventMode = 'none' | 'passive' | 'auto' | 'static' | 'dynamic';
@@ -104,7 +109,8 @@ export interface ContainerOptions<C extends Container = Container> extends Point
     isRenderGroup?: boolean;
     cullable?: boolean;
     cullArea?: Rectangle;
-    filters?: unknown;
+    filters?: Filter | readonly Filter[] | null;
+    filterArea?: Rectangle;
     onRender?: ((renderer: unknown) => void) | null;
 }
 
@@ -112,7 +118,14 @@ export type Mask = Container | null;
 export interface MaskOptions {
     mask: Mask;
     inverse?: boolean;
-    channel?: string;
+    /** What of a Sprite used as a mask decides how much is shown: how bright it is, or how opaque. */
+    channel?: 'red' | 'alpha';
+}
+
+export interface CacheAsTextureOptions {
+    resolution?: number;
+    antialias?: boolean;
+    scaleMode?: ScaleMode;
 }
 
 // biome-ignore lint/suspicious/noUnsafeDeclarationMerging: the on… handlers are plain properties read by the event system.
@@ -161,7 +174,12 @@ export class Container<C extends Container = any> extends EventEmitter<Container
     private _maskInverse = false;
     /** How many containers use this one as their mask: a mask is not drawn itself. */
     _maskUses = 0;
-    private _filters: readonly unknown[] = [];
+    private _maskChannel: 'red' | 'alpha' = 'red';
+    private _maskFilter: MaskFilter | null = null;
+    private _filters: readonly Filter[] = [];
+    /** What `filters` run over, in this container's own space; its bounds when left out. */
+    filterArea?: Rectangle;
+    private _cache: { options: CacheAsTextureOptions; picture: RenderTexture | null; bounds: Bounds } | null = null;
 
     private readonly _local = new Matrix();
     private _localDirty = false;
@@ -510,7 +528,7 @@ export class Container<C extends Container = any> extends EventEmitter<Container
     protected addOwnBounds(_bounds: Bounds, _matrix: Matrix | null): void {}
 
     /** Adds what can be seen of this branch; `matrix` leads from here to the caller. */
-    private addBranchBounds(out: Bounds, matrix: Matrix | null): void {
+    _addBounds(out: Bounds, matrix: Matrix | null): void {
         if (this.boundsArea) {
             out.addRect(this.boundsArea, matrix);
             return;
@@ -521,13 +539,13 @@ export class Container<C extends Container = any> extends EventEmitter<Container
             if (!child._visible || child._maskUses > 0) continue;
             const childMatrix = child.localTransform.clone();
             if (matrix) childMatrix.prepend(matrix);
-            child.addBranchBounds(target, childMatrix);
+            child._addBounds(target, childMatrix);
         }
         if (!this._mask) return;
         if (!this._maskInverse) {
             const toHere = this._mask.worldTransform.clone().prepend(this.worldTransform.clone().invert());
             const mask = new Bounds();
-            this._mask.addBranchBounds(mask, matrix ? toHere.prepend(matrix) : toHere);
+            this._mask._addBounds(mask, matrix ? toHere.prepend(matrix) : toHere);
             target.addBoundsMask(mask);
         }
         if (target.isPositive) out.addBounds(target, null);
@@ -535,7 +553,7 @@ export class Container<C extends Container = any> extends EventEmitter<Container
 
     getLocalBounds(out: Bounds = new Bounds()): Bounds {
         out.clear();
-        this.addBranchBounds(out, null);
+        this._addBounds(out, null);
         if (!out.isValid) out.set(0, 0, 0, 0);
         return out;
     }
@@ -543,7 +561,7 @@ export class Container<C extends Container = any> extends EventEmitter<Container
     /** The box around this container on the stage. */
     getBounds(_skipUpdate?: boolean, out: Bounds = new Bounds()): Bounds {
         out.clear();
-        this.addBranchBounds(out, this.worldTransform.clone());
+        this._addBounds(out, this.worldTransform.clone());
         if (!out.isValid) out.set(0, 0, 0, 0);
         return out;
     }
@@ -603,11 +621,11 @@ export class Container<C extends Container = any> extends EventEmitter<Container
         this.setMask({ mask: typeof value === 'number' ? null : value });
     }
 
-    setMask({ mask, inverse = false, channel }: MaskOptions): void {
-        if (channel && channel !== 'alpha') warnOnce('Masks use the shape of the mask; its colour channels are ignored.');
+    setMask({ mask, inverse = false, channel = 'red' }: MaskOptions): void {
         if (this._mask) this._mask._maskUses--;
         this._mask = mask;
         this._maskInverse = inverse;
+        this._maskChannel = channel;
         if (mask) mask._maskUses++;
     }
 
@@ -615,14 +633,11 @@ export class Container<C extends Container = any> extends EventEmitter<Container
         return this._maskInverse;
     }
 
-    get filters(): readonly unknown[] {
+    get filters(): readonly Filter[] {
         return this._filters;
     }
-    set filters(value: unknown) {
-        this._filters = value ? (Array.isArray(value) ? value : [value]) : [];
-        if (this._filters.length) {
-            warnOnce('Filters are not drawn. Use app.world.setPostProcess() for effects over the 3D scene.');
-        }
+    set filters(value: Filter | readonly Filter[] | null | undefined) {
+        this._filters = value ? ([value].flat() as Filter[]) : [];
     }
 
     // The engine draws the whole tree in a few calls already, so grouping a part of
@@ -634,11 +649,21 @@ export class Container<C extends Container = any> extends EventEmitter<Container
     disableRenderGroup(): void {
         this.isRenderGroup = false;
     }
-    isCachedAsTexture = false;
-    cacheAsTexture(value: boolean | object): void {
-        this.isCachedAsTexture = !!value;
+
+    /**
+     * Draws this branch once and then its picture, with its filters and mask, until
+     * `updateCacheTexture()`. For what takes long to draw and hardly changes.
+     */
+    cacheAsTexture(value: boolean | CacheAsTextureOptions): void {
+        this._cache?.picture?.destroy(true);
+        this._cache = value ? { options: value === true ? {} : value, picture: null, bounds: new Bounds() } : null;
     }
-    updateCacheTexture(): void {}
+    get isCachedAsTexture(): boolean {
+        return this._cache !== null;
+    }
+    updateCacheTexture(): void {
+        if (this._cache) this.cacheAsTexture(this._cache.options);
+    }
 
     // ── Events ────────────────────────────────────────────────────────────
 
@@ -683,24 +708,91 @@ export class Container<C extends Container = any> extends EventEmitter<Container
 
     // ── Drawing ───────────────────────────────────────────────────────────
 
-    /** Writes this branch into the frame, back to front. */
-    _render(list: DisplayList, parent: Matrix, parentTint: number, parentAlpha: number, parentBlend: BlendMode): void {
+    /** Writes this branch into the frame, back to front. `local` stands in for where this container is. */
+    _render(
+        list: DisplayList,
+        parent: Matrix,
+        parentTint: number,
+        parentAlpha: number,
+        parentBlend: BlendMode,
+        local = this.localTransform,
+    ): void {
         if (!this._visible || !this.renderable || this._maskUses > 0) return;
         this.onRender?.(list.renderer);
         const alpha = parentAlpha * this._alpha;
         if (alpha <= 0) return;
 
-        const world = this._frame.appendFrom(this.localTransform, parent);
+        const world = this._frame.appendFrom(local, parent);
         const tint = multiplyColors(this._tint, parentTint);
         const blend = this.blendMode === 'inherit' ? parentBlend : this.blendMode;
 
-        if (this._mask) list.pushMask(this._mask, this._mask.worldTransform.clone().prepend(list.base), this._maskInverse);
+        if (this._cache) this.drawCached(list, world, tint, alpha, blend);
+        else this.drawWithEffects(list, world, tint, alpha, blend);
+    }
+
+    private drawBranch(list: DisplayList, world: Matrix, tint: number, alpha: number, blend: BlendMode): void {
         this.drawSelf(list, world, tint, alpha, blend);
-        if (this.children.length) {
-            if (this.sortableChildren) this.sortChildren();
-            for (const child of this.children) child._render(list, world, tint, alpha, blend);
+        if (!this.children.length) return;
+        if (this.sortableChildren) this.sortChildren();
+        for (const child of this.children) child._render(list, world, tint, alpha, blend);
+    }
+
+    /** The filters run first, and the mask cuts what they made. */
+    private drawWithEffects(list: DisplayList, world: Matrix, tint: number, alpha: number, blend: BlendMode): void {
+        const mask = this._mask;
+        if (!mask && !this._filters.length) {
+            this.drawBranch(list, world, tint, alpha, blend);
+            return;
         }
-        if (this._mask) list.popMask();
+        // Squashed flat, there is nothing to see, and no way back to the mask's place.
+        if (world.a * world.d === world.b * world.c) return;
+        const effects = list.renderer.filter;
+        let isPicture = false;
+        if (mask) {
+            const maskWorld = world.clone().append(this.worldTransform.clone().invert()).append(mask.worldTransform);
+            isPicture = mask._isPictureMask;
+            if (isPicture) {
+                this._maskFilter ??= new MaskFilter({ sprite: mask as unknown as Sprite });
+                const filter = Object.assign(this._maskFilter, {
+                    sprite: mask,
+                    inverse: this._maskInverse,
+                    channel: this._maskChannel,
+                });
+                const area = new Bounds();
+                mask._addBounds(area, maskWorld);
+                if (!effects._push(list, this, world, [filter], this._maskInverse ? null : area)) return;
+            } else {
+                list.pushMask(mask, maskWorld, this._maskInverse);
+            }
+        }
+        const isFiltered = this._filters.length > 0 && effects._push(list, this, world, this._filters);
+        this.drawBranch(list, world, tint, alpha, blend);
+        if (isFiltered) effects._pop();
+        if (isPicture) effects._pop();
+        else if (mask) list.popMask();
+    }
+
+    private drawCached(list: DisplayList, world: Matrix, tint: number, alpha: number, blend: BlendMode): void {
+        const cache = this._cache!;
+        const { bounds } = cache;
+        if (!cache.picture) {
+            const { resolution = list.target.root.scale, scaleMode } = cache.options;
+            this.getLocalBounds(bounds);
+            bounds.set(Math.floor(bounds.minX), Math.floor(bounds.minY), Math.ceil(bounds.maxX), Math.ceil(bounds.maxY));
+            if (!bounds.isPositive) return;
+            const { width, height } = bounds;
+            cache.picture = RenderTexture.create({ width, height, resolution, scaleMode });
+            list.drawInto(cache.picture, bounds.minX, bounds.minY, [0, 0, 0, 0], (own) =>
+                this.drawWithEffects(list, own, 0xffffff, 1, 'normal'),
+            );
+        }
+        const { source, uvs } = cache.picture;
+        list.quad(source, world, bounds.minX, bounds.minY, bounds.maxX, bounds.maxY, uvs, tint, alpha, blend);
+    }
+
+    /** As a mask, this shows as much as its picture is bright, and not just where it is. */
+    get _isPictureMask(): boolean {
+        return false;
     }
 
     /** What this kind of container draws before its children. */
@@ -712,6 +804,7 @@ export class Container<C extends Container = any> extends EventEmitter<Container
         const children = this.removeChildren();
         this.removeFromParent();
         this.setMask({ mask: null });
+        this.cacheAsTexture(false);
         this.emit('destroyed', this);
         this.removeAllListeners();
         this.onRender = null;

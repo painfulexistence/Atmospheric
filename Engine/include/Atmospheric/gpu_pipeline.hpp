@@ -271,6 +271,7 @@ public:
         Premultiplied,// 1,     1-src.a
         PremultipliedAdditive,// 1, 1
         PremultipliedMultiply,// dst, 1-src.a
+        Erase,// 0, 1-src.a
     };
 
     // Enable standard src-alpha / one-minus-src-alpha blending (kept for
@@ -344,5 +345,8 @@ private:
     bool _depthOnlyPipeline = false;
     uint32_t _sampleCount = 1;
 };
+
+// The factors of a blend mode, for pipelines made without the builder.
+WGPUBlendState GpuBlendStateOf(GpuPipelineBuilder::Blend blend);
 
 #endif// AE_USE_WEBGPU && __EMSCRIPTEN__

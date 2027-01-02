@@ -3,6 +3,7 @@
 #include "gfx_factory.hpp"
 #include "gpu_pipeline.hpp"
 #include <algorithm>
+#include <cstring>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
@@ -18,6 +19,8 @@ GPUCanvasPass::~GPUCanvasPass() {
     for (uint32_t s = 0; s < UNIFORM_SLOT_COUNT; ++s) {
         if (_vertexBufs[s]) wgpuBufferRelease(_vertexBufs[s]);
         if (_indexBufs[s]) wgpuBufferRelease(_indexBufs[s]);
+        if (_blockBGs[s]) wgpuBindGroupRelease(_blockBGs[s]);
+        if (_blockBufs[s]) wgpuBufferRelease(_blockBufs[s]);
     }
     if (_whiteTex) wgpuTextureRelease(_whiteTex);
     if (_samplerLinear) wgpuSamplerRelease(_samplerLinear);
@@ -120,9 +123,9 @@ void GPUCanvasPass::_init(WGPUDevice device, WGPUQueue queue, WGPUTextureFormat 
     _indices.reserve(static_cast<size_t>(INITIAL_INDICES));
 }
 
-void GPUCanvasPass::_reserve(WGPUBuffer& buffer, uint64_t size, WGPUBufferUsage usage) {
+bool GPUCanvasPass::_reserve(WGPUBuffer& buffer, uint64_t size, WGPUBufferUsage usage) {
     const uint64_t current = buffer ? wgpuBufferGetSize(buffer) : 0;
-    if (size <= current) return;
+    if (size <= current) return false;
     // Releasing is safe even if this frame already recorded the old buffer: the
     // command buffer keeps it alive until it has run.
     if (buffer) wgpuBufferRelease(buffer);
@@ -130,6 +133,7 @@ void GPUCanvasPass::_reserve(WGPUBuffer& buffer, uint64_t size, WGPUBufferUsage 
     d.size = std::max(size, current * 2);
     d.usage = usage | WGPUBufferUsage_CopyDst;
     buffer = wgpuDeviceCreateBuffer(_device, &d);
+    return true;
 }
 
 const std::vector<GpuVertexAttr>& GPUCanvasPass::_quadAttrs() {
@@ -153,7 +157,7 @@ WGPURenderPipeline GPUCanvasPass::_getOrCreatePipeline(Variant v, const RenderSt
                        .bgl(_uniformBGL)
                        .bgl(_texBGL)
                        .vertex((uint64_t)FLOATS_PER_VERT * sizeof(float), _quadAttrs())
-                       .blend(_mapBlend(rs.blend));
+                       .blend(MapBlend(rs.blend));
 
     switch (v) {
     case Variant::Canvas:
@@ -171,11 +175,38 @@ WGPURenderPipeline GPUCanvasPass::_getOrCreatePipeline(Variant v, const RenderSt
         // swapchain — different color format, no depth, single sample.
         builder.colorFormat(GfxFactory::GetSwapchainFormat());
         break;
+    case Variant::Texture:
+        builder.colorFormat(WGPUTextureFormat_RGBA8Unorm);
+        break;
     }
 
     WGPURenderPipeline pipe = builder.build().pipeline;
     _pipelines[{ v, rsHash }] = pipe;
     return pipe;
+}
+
+CanvasShaders::PassFormat GPUCanvasPass::_passFormat(Variant v) const {
+    switch (v) {
+    case Variant::Canvas:
+        return { _sceneFormat, _sceneSampleCount, true, WGPUCompareFunction_Always };
+    case Variant::WorldCanvas:
+        return { _sceneFormat, _sceneSampleCount, true, WGPUCompareFunction_LessEqual };
+    case Variant::UI:
+        return { GfxFactory::GetSwapchainFormat() };
+    default:
+        return { WGPUTextureFormat_RGBA8Unorm };
+    }
+}
+
+void GPUCanvasPass::_dropReleasedTextures() {
+    for (auto it = _texBGCache.begin(); it != _texBGCache.end();) {
+        if (it->first == 0 || GfxFactory::GetWGPUTexture(it->first)) {
+            ++it;
+            continue;
+        }
+        wgpuBindGroupRelease(it->second.bg);
+        it = _texBGCache.erase(it);
+    }
 }
 
 RenderState GPUCanvasPass::_toRenderState(BlendMode m) {
@@ -188,7 +219,7 @@ RenderState GPUCanvasPass::_toRenderState(BlendMode m) {
     return rs;
 }
 
-GpuPipelineBuilder::Blend GPUCanvasPass::_mapBlend(BlendMode m) {
+GpuPipelineBuilder::Blend GPUCanvasPass::MapBlend(BlendMode m) {
     switch (m) {
     case BlendMode::None:
         return GpuPipelineBuilder::Blend::None;
@@ -206,6 +237,8 @@ GpuPipelineBuilder::Blend GPUCanvasPass::_mapBlend(BlendMode m) {
         return GpuPipelineBuilder::Blend::PremultipliedAdditive;
     case BlendMode::PremultipliedMultiply:
         return GpuPipelineBuilder::Blend::PremultipliedMultiply;
+    case BlendMode::Erase:
+        return GpuPipelineBuilder::Blend::Erase;
     }
     return GpuPipelineBuilder::Blend::Alpha;
 }
@@ -237,8 +270,10 @@ WGPUBindGroup GPUCanvasPass::_getOrCreateTexBG(uint32_t texID) {
 
 void GPUCanvasPass::Render(
     CommandEncoder* enc,
+    const Output& output,
     const glm::mat4& viewProj,
     const std::vector<BatchDrawCommand>& commands,
+    CanvasShaders& shaders,
     bool depthTest,
     bool toSwapchain,
     uint32_t sceneSampleCount
@@ -259,33 +294,50 @@ void GPUCanvasPass::Render(
     glm::mat4 vp = depthTest ? viewProj : GpuProjectionZ01() * viewProj;
 
     if (commands.empty()) return;
+    _dropReleasedTextures();
 
-    // ── Build CPU vertex/index staging and per-(texture, blend) batch list ─
-    // Batches split on either axis change so pipeline / bind-group binds can
-    // stay contiguous during the record loop.
-    struct DrawBatch {
-        uint32_t texID;
-        BlendMode blend;
-        uint32_t idxOffset;
-        uint32_t idxCount;
+    // ── Build CPU vertex/index staging and the list of steps ───────────────
+    // Triangles split on either axis change (texture, blend) so pipeline /
+    // bind-group binds can stay contiguous during the record loop.
+    struct Step {
+        uint32_t texID = 0;
+        BlendMode blend = BlendMode::None;
+        uint32_t idxOffset = 0;
+        uint32_t idxCount = 0;
+        const CanvasTarget* target = nullptr;// go on with this one
+        const CanvasShaderDraw* shader = nullptr;
+        uint32_t block = 0;// where its data starts in _blocks
     };
-    std::vector<DrawBatch> batches;
+    std::vector<Step> steps;
 
     _verts.clear();
     _indices.clear();
+    _blocks.clear();
 
-    uint32_t curTex = UINT32_MAX;
-    BlendMode curBlend = BlendMode::None;
-    bool haveBatch = false;
     int vertOff = 0;
     uint32_t idxOff = 0;
 
     for (const auto& cmd : commands) {
-        if (!haveBatch || cmd.textureID != curTex || cmd.blendMode != curBlend) {
-            curTex = cmd.textureID;
-            curBlend = cmd.blendMode;
-            haveBatch = true;
-            batches.push_back({ curTex, curBlend, idxOff, 0u });
+        if (cmd.target || cmd.shader) {
+            Step& step = steps.emplace_back();
+            step.target = cmd.target.get();
+            step.shader = cmd.shader.get();
+            step.blend = cmd.blendMode;
+            step.block = static_cast<uint32_t>(_blocks.size());
+            if (step.shader) shaders.StageBlocks(*step.shader, _blocks);
+            if (step.target && step.target->textureID) {
+                const glm::vec2 end = step.target->origin + step.target->extent;
+                const glm::mat4 projection =
+                    GpuProjectionZ01()
+                    * glm::ortho(step.target->origin.x, end.x, end.y, step.target->origin.y, -1.0f, 1.0f);
+                _blocks.resize(_blocks.size() + UNIFORM_SLOT_STRIDE);
+                std::memcpy(_blocks.data() + step.block, glm::value_ptr(projection), 64);
+            }
+            continue;
+        }
+        if (steps.empty() || steps.back().target || steps.back().shader || cmd.textureID != steps.back().texID
+            || cmd.blendMode != steps.back().blend) {
+            steps.push_back({ .texID = cmd.textureID, .blend = cmd.blendMode, .idxOffset = idxOff });
         }
 
         // flags: 1=solid color (no texture), 0=textured
@@ -307,7 +359,7 @@ void GPUCanvasPass::Render(
         for (uint32_t idx : cmd.indices)
             _indices.push_back(idx + static_cast<uint32_t>(vertOff));
 
-        batches.back().idxCount += static_cast<uint32_t>(cmd.indices.size());
+        steps.back().idxCount += static_cast<uint32_t>(cmd.indices.size());
         vertOff += static_cast<int>(cmd.vertices.size());
         idxOff += static_cast<uint32_t>(cmd.indices.size());
     }
@@ -323,31 +375,94 @@ void GPUCanvasPass::Render(
     _reserve(_indexBufs[slot], _indices.size() * sizeof(uint32_t), WGPUBufferUsage_Index);
     wgpuQueueWriteBuffer(_queue, _vertexBufs[slot], 0, _verts.data(), _verts.size() * sizeof(float));
     wgpuQueueWriteBuffer(_queue, _indexBufs[slot], 0, _indices.data(), _indices.size() * sizeof(uint32_t));
+    if (!_blocks.empty()) {
+        if (_reserve(_blockBufs[slot], _blocks.size(), WGPUBufferUsage_Uniform)) {
+            if (_blockBGs[slot]) wgpuBindGroupRelease(_blockBGs[slot]);
+            _blockBGs[slot] = GpuBindGroupBuilder(_device, _uniformBGL).buffer(0, _blockBufs[slot], 64).build();
+        }
+        wgpuQueueWriteBuffer(_queue, _blockBufs[slot], 0, _blocks.data(), _blocks.size());
+    }
 
-    // ── Record into the render pass already opened by the caller ──────────
-    // (caller must have called sceneRT->Begin(enc) before this and will call
-    // End() afterward — we do not own the pass or command-buffer lifecycle.)
+    // ── Record ─────────────────────────────────────────────────────────────
     auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
-    WGPURenderPassEncoder pass = gpuEnc->pass;
-    if (!pass) return;
+    const Variant passVariant = toSwapchain ? Variant::UI : depthTest ? Variant::WorldCanvas : Variant::Canvas;
 
-    const Variant variant = toSwapchain ? Variant::UI : depthTest ? Variant::WorldCanvas : Variant::Canvas;
-
-    wgpuRenderPassEncoderSetBindGroup(pass, 0, _uniformBG, 1, &uniformOff);
-    wgpuRenderPassEncoderSetVertexBuffer(pass, 0, _vertexBufs[slot], 0, WGPU_WHOLE_SIZE);
-    wgpuRenderPassEncoderSetIndexBuffer(pass, _indexBufs[slot], WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
-
+    Variant variant = passVariant;
+    WGPUBindGroup projectionBG = _uniformBG;
+    uint32_t projectionOff = uniformOff;
+    WGPURenderPassEncoder pass = nullptr;
+    bool isInTexture = false;
+    bool isReadyForTriangles = false;
     WGPURenderPipeline curPipeline = nullptr;
-    for (const auto& batch : batches) {
-        if (batch.idxCount == 0) continue;
-        WGPURenderPipeline pipe = _getOrCreatePipeline(variant, _toRenderState(batch.blend));
+
+    auto close = [&] {
+        if (pass && isInTexture) {
+            wgpuRenderPassEncoderEnd(pass);
+            wgpuRenderPassEncoderRelease(pass);
+        } else if (pass) {
+            output.close();
+        }
+        pass = nullptr;
+        isReadyForTriangles = false;
+    };
+
+    for (const auto& step : steps) {
+        if (step.target) {
+            close();
+            isInTexture = step.target->textureID != 0;
+            variant = isInTexture ? Variant::Texture : passVariant;
+            projectionBG = isInTexture ? _blockBGs[slot] : _uniformBG;
+            projectionOff = isInTexture ? step.block : uniformOff;
+            WGPUTexture texture = isInTexture ? GfxFactory::GetWGPUTexture(step.target->textureID) : nullptr;
+            if (!texture) continue;
+
+            WGPUTextureView view = wgpuTextureCreateView(texture, nullptr);
+            WGPURenderPassColorAttachment ca{};
+            ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+            ca.view = view;
+            ca.loadOp = step.target->clear ? WGPULoadOp_Clear : WGPULoadOp_Load;
+            ca.storeOp = WGPUStoreOp_Store;
+            const glm::vec4& c = step.target->clearColor;
+            ca.clearValue = { c.r, c.g, c.b, c.a };
+            WGPURenderPassDescriptor desc{};
+            desc.colorAttachmentCount = 1;
+            desc.colorAttachments = &ca;
+            pass = wgpuCommandEncoderBeginRenderPass(gpuEnc->encoder, &desc);
+            const glm::ivec2& size = step.target->size;
+            wgpuRenderPassEncoderSetViewport(
+                pass, 0.0f, 0.0f, static_cast<float>(size.x), static_cast<float>(size.y), 0.0f, 1.0f
+            );
+            wgpuTextureViewRelease(view);
+            continue;
+        }
+
+        // The pass on the caller's target opens only when something is drawn on it.
+        if (!pass && !isInTexture && output.open()) pass = gpuEnc->pass;
+        if (!pass) continue;
+
+        if (step.shader) {
+            shaders.Record(pass, _passFormat(variant), *step.shader, step.blend, _blockBufs[slot], step.block);
+            isReadyForTriangles = false;
+            continue;
+        }
+
+        if (step.idxCount == 0) continue;
+        if (!isReadyForTriangles) {
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, projectionBG, 1, &projectionOff);
+            wgpuRenderPassEncoderSetVertexBuffer(pass, 0, _vertexBufs[slot], 0, WGPU_WHOLE_SIZE);
+            wgpuRenderPassEncoderSetIndexBuffer(pass, _indexBufs[slot], WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+            isReadyForTriangles = true;
+            curPipeline = nullptr;
+        }
+        WGPURenderPipeline pipe = _getOrCreatePipeline(variant, _toRenderState(step.blend));
         if (pipe != curPipeline) {
             wgpuRenderPassEncoderSetPipeline(pass, pipe);
             curPipeline = pipe;
         }
-        WGPUBindGroup texBG = _getOrCreateTexBG(batch.texID);
+        WGPUBindGroup texBG = _getOrCreateTexBG(step.texID);
         wgpuRenderPassEncoderSetBindGroup(pass, 1, texBG, 0, nullptr);
-        wgpuRenderPassEncoderDrawIndexed(pass, batch.idxCount, 1, batch.idxOffset, 0, 0);
+        wgpuRenderPassEncoderDrawIndexed(pass, step.idxCount, 1, step.idxOffset, 0, 0);
     }
+    close();
 }
 #endif// AE_USE_WEBGPU && __EMSCRIPTEN__

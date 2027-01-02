@@ -2,7 +2,10 @@
 //
 // The crates, the balls and the light belong to the engine's 3D world; the panel,
 // the button and the points that pop up are a PixiJS-style stage drawn over it.
-import { Application, Container, Graphics, Text } from '@atmospheric/js';
+import { Application, BlurFilter, Container, Filter, Graphics, Text } from '@atmospheric/js';
+import shineFragment from './shine.frag?raw';
+import shineVertex from './shine.vert?raw';
+import shineWgsl from './shine.wgsl?raw';
 
 const app = new Application();
 await app.init({
@@ -36,7 +39,15 @@ const box = world.createBox();
 const sphere = world.createSphere(0.35);
 const ground = world.createMaterial({ color: 0x6b8f71 });
 const ballMaterial = world.createMaterial({ color: 0x22313f, roughness: 0.35, metallic: 0.2 });
-const crateMaterials = [0xe4572e, 0xf3a712, 0xa8c686, 0x669bbc].map((color) => world.createMaterial({ color }));
+// What the crates look like is drawn once, like anything on the stage, and then is a texture.
+const planks = new Graphics().rect(0, 0, 128, 128).fill(0xffffff);
+for (let x = 0; x < 128; x += 32) planks.rect(x + 2, 0, 28, 128).fill(0xe2d3bd);
+planks.rect(6, 6, 116, 116).stroke({ width: 12, color: 0xc9b190 });
+planks.moveTo(14, 114).lineTo(114, 14).stroke({ width: 14, color: 0xc9b190 });
+const wood = app.renderer.generateTexture({ target: planks, resolution: 2 });
+const crateMaterials = [0xe4572e, 0xf3a712, 0xa8c686, 0x669bbc].map((color) =>
+    world.createMaterial({ color, map: wood }),
+);
 
 const PLATFORM = [9, 1, 5];
 world
@@ -98,8 +109,24 @@ const score = new Text({ text: '', style: { fontSize: 30, fontWeight: 'bold', fi
 const detail = new Text({ text: '', style: { fontSize: 14, fill: 0xb8c4ce } });
 score.position.set(18, 14);
 detail.position.set(18, 56);
-hud.addChild(panel, score, detail);
+const shadow = new Graphics().roundRect(0, 4, 220, 92, 14).fill({ color: 0x10181f, alpha: 0.6 });
+const blur = new BlurFilter({ strength: 8 });
+blur.padding = 32; // room to fade out in
+shadow.filters = blur;
+hud.addChild(shadow, panel, score, detail);
 hud.position.set(16, 16);
+
+// A shader of our own: a light that runs over the panel when a crate falls.
+const shine = Filter.from({
+    gl: { vertex: shineVertex, fragment: shineFragment },
+    gpu: {
+        vertex: { source: shineWgsl, entryPoint: 'vertexMain' },
+        fragment: { source: shineWgsl, entryPoint: 'fragmentMain' },
+    },
+    resources: { shine: { uPlace: { value: 2, type: 'f32' } } },
+    resolution: 'inherit',
+});
+panel.filters = shine;
 
 const button = new Container({ eventMode: 'static', cursor: 'pointer' });
 const face = new Graphics().roundRect(0, 0, 120, 44, 22).fill(0xe4572e);
@@ -168,6 +195,7 @@ ticker.add(({ deltaMS }) => {
     for (const crate of crates.filter((crate) => crate.y < -2)) {
         const at = world.toStage(crate.position);
         if (at) popUp('+1', at);
+        shine.resources.shine.uniforms.uPlace = -0.5;
         crate.destroy();
     }
     crates = crates.filter((crate) => !crate.destroyed);
@@ -179,6 +207,9 @@ ticker.add(({ deltaMS }) => {
         popup.alpha -= seconds;
         if (popup.alpha <= 0) popup.destroy();
     }
+
+    const light = shine.resources.shine.uniforms;
+    light.uPlace = Math.min(2, light.uPlace + seconds * 2.5);
 
     const { width, height } = app.screen;
     score.text = crates.length ? `${total - crates.length} / ${total}` : 'All down!';

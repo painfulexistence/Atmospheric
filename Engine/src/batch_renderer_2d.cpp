@@ -1,6 +1,7 @@
 #include "batch_renderer_2d.hpp"
 #include "asset_manager.hpp"
 #include "batch_geometry.hpp"
+#include "canvas_shader.hpp"
 #include "console_subsystem.hpp"
 #include "gfx_factory.hpp"
 #include "globals.hpp"// provides glad on native, GLES3/gl3.h on Emscripten
@@ -46,6 +47,13 @@ struct BatchRenderer2D::Renderer2DData {
 
     // WebGPU only: batches closed since the last DrainToCommands().
     std::vector<BatchDrawCommand> closedCommands;
+
+    // What the pass draws on, to come back to from a texture.
+    glm::mat4 passProjection = glm::mat4(1.0f);
+    Output passOutput;
+    bool isInTexture = false;
+
+    CanvasShaders shaders;
 };
 
 // Every glGetError waits for the GPU process in a browser, which costs far more
@@ -58,6 +66,41 @@ static void CheckBatchErrors([[maybe_unused]] const char* where) {
         ConsoleSubsystem::Get()->Error(fmt::format("BatchRenderer2D::{}: {}", where, err));
     }
 #endif
+}
+
+// The blend states of gpu_pipeline.cpp: keep them in step.
+static void ApplyBlendMode(BlendMode mode) {
+    if (mode == BlendMode::None) {
+        glDisable(GL_BLEND);
+        return;
+    }
+    glEnable(GL_BLEND);
+    switch (mode) {
+    case BlendMode::Additive:
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        break;
+    case BlendMode::Multiply:
+        glBlendFunc(GL_DST_COLOR, GL_ZERO);
+        break;
+    case BlendMode::Screen:
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
+        break;
+    case BlendMode::Premultiplied:
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        break;
+    case BlendMode::PremultipliedAdditive:
+        glBlendFunc(GL_ONE, GL_ONE);
+        break;
+    case BlendMode::PremultipliedMultiply:
+        glBlendFuncSeparate(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        break;
+    case BlendMode::Erase:
+        glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+        break;
+    default:
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        break;
+    }
 }
 
 BatchRenderer2D::BatchRenderer2D() {
@@ -147,6 +190,7 @@ void BatchRenderer2D::Init() {
 }
 
 void BatchRenderer2D::Shutdown() {
+    m_Data->shaders.Shutdown();
     if (m_Data->quadVao) {
         glDeleteVertexArrays(1, &m_Data->quadVao);
         m_Data->quadVao = 0;
@@ -168,7 +212,9 @@ void BatchRenderer2D::Shutdown() {
     m_Data->quadIndexBufferBase.reset();
 }
 
-void BatchRenderer2D::BeginBatch(const glm::mat4& viewProj, BlendMode blendMode) {
+void BatchRenderer2D::BeginBatch(const glm::mat4& viewProj, const Output& output, BlendMode blendMode) {
+    m_Data->passProjection = viewProj;
+    m_Data->passOutput = output;
     m_Data->textureShader = AssetManager::Get().GetShader("canvas");// Or "batch_2d"
     m_Data->textureShader->Activate();
 
@@ -185,6 +231,7 @@ void BatchRenderer2D::BeginBatch(const glm::mat4& viewProj, BlendMode blendMode)
 }
 
 void BatchRenderer2D::EndBatch() {
+    ResetTarget();
     Flush();
 }
 
@@ -219,38 +266,7 @@ void BatchRenderer2D::Flush() {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_Data->quadIbo);
     glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, indexDataSize, m_Data->quadIndexBufferBase.get());
 
-    // Apply blend mode
-    if (m_Data->currentBlendMode == BlendMode::None) {
-        glDisable(GL_BLEND);
-    } else {
-        glEnable(GL_BLEND);
-        switch (m_Data->currentBlendMode) {
-        case BlendMode::Alpha:
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            break;
-        case BlendMode::Additive:
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-            break;
-        case BlendMode::Multiply:
-            glBlendFunc(GL_DST_COLOR, GL_ZERO);
-            break;
-        case BlendMode::Screen:
-            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
-            break;
-        case BlendMode::Premultiplied:
-            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            break;
-        case BlendMode::PremultipliedAdditive:
-            glBlendFunc(GL_ONE, GL_ONE);
-            break;
-        case BlendMode::PremultipliedMultiply:
-            glBlendFunc(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA);
-            break;
-        default:
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            break;
-        }
-    }
+    ApplyBlendMode(m_Data->currentBlendMode);
 
     // Bind textures
     for (uint32_t i = 0; i < m_Data->textureSlotIndex; i++) {
@@ -719,7 +735,62 @@ void BatchRenderer2D::DrawGeometry(
     m_Data->stats.quadCount += static_cast<uint32_t>(indices.size()) / 6;// Approx
 }
 
+void BatchRenderer2D::SetTarget(const CanvasTarget& target) {
+    Flush();
+    m_Data->isInTexture = true;
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
+        m_Data->closedCommands.emplace_back().target = std::make_shared<CanvasTarget>(target);
+        return;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, GfxFactory::GetFramebuffer(target.textureID));
+    glViewport(0, 0, target.size.x, target.size.y);
+    if (target.clear) {
+        const glm::vec4& c = target.clearColor;
+        glClearColor(c.r, c.g, c.b, c.a);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    // The first row of a texture is the bottom of a framebuffer: turned over, so
+    // that a texture drawn into reads the same way as one uploaded.
+    const glm::vec2 end = target.origin + target.extent;
+    m_Data->textureShader->SetUniform(
+        "Projection", glm::ortho(target.origin.x, end.x, target.origin.y, end.y, -1.0f, 1.0f)
+    );
+}
+
+void BatchRenderer2D::ResetTarget() {
+    if (!m_Data->isInTexture) return;
+    Flush();
+    m_Data->isInTexture = false;
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
+        m_Data->closedCommands.emplace_back().target = std::make_shared<CanvasTarget>();
+        return;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, m_Data->passOutput.framebuffer);
+    glViewport(0, 0, m_Data->passOutput.size.x, m_Data->passOutput.size.y);
+    m_Data->textureShader->SetUniform("Projection", m_Data->passProjection);
+}
+
+CanvasShaders& BatchRenderer2D::GetShaders() {
+    return m_Data->shaders;
+}
+
+void BatchRenderer2D::DrawShader(const CanvasShaderDraw& draw) {
+    Flush();
+    m_Data->stats.drawCalls++;
+    if (GfxFactory::GetBackend() == GfxBackend::WebGPU) {
+        BatchDrawCommand& command = m_Data->closedCommands.emplace_back();
+        command.shader = std::make_shared<CanvasShaderDraw>(draw);
+        command.blendMode = m_Data->currentBlendMode;
+        return;
+    }
+    ApplyBlendMode(m_Data->currentBlendMode);
+    m_Data->shaders.Draw(draw);
+    m_Data->textureShader->Activate();
+}
+
 std::vector<BatchDrawCommand> BatchRenderer2D::DrainToCommands() {
+    ResetTarget();
     CloseBatch();
     return std::exchange(m_Data->closedCommands, {});
 }

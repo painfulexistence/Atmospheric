@@ -1,6 +1,7 @@
 #include "stage_drawable.hpp"
 #include "Atmospheric/console_subsystem.hpp"
 #include "Atmospheric/graphics_subsystem.hpp"
+#include "Atmospheric/renderer.hpp"
 #include <bit>
 
 // To the premultiplied colour the blend modes expect.
@@ -26,6 +27,11 @@ uint32_t* StageDrawable::Reserve(size_t words) {
 
 void StageDrawable::Commit(size_t words) {
     _listSize = std::min(words, _list.size());
+}
+
+void StageDrawable::DrawNow() {
+    GraphicsSubsystem::Get()->renderer->DrawCanvas([this](BatchRenderer2D* renderer) { Draw(renderer); });
+    _listSize = 0;
 }
 
 uint32_t StageDrawable::CreateGeometry() {
@@ -80,6 +86,7 @@ void StageDrawable::Draw(BatchRenderer2D* renderer) {
     };
 
     _clips.clear();
+    _targets.clear();
     while (word < end) {
         switch (static_cast<Op>(*word++)) {
         case Op::Quad: {
@@ -162,6 +169,62 @@ void StageDrawable::Draw(BatchRenderer2D* renderer) {
         case Op::ClipPop:
             if (!_clips.empty()) _clips.pop_back();
             break;
+        case Op::TargetPush: {
+            Flush(renderer);
+            Target& next = _targets.emplace_back();
+            CanvasTarget& target = next.target;
+            target.textureID = *word++;
+            target.size.x = static_cast<int>(*word++);
+            target.size.y = static_cast<int>(*word++);
+            target.clear = *word++ != 0;
+            for (int i = 0; i < 4; ++i)
+                target.clearColor[i] = readFloat();
+            target.origin = readPoint();
+            target.extent = readPoint();
+            next.clipsOutside.swap(_clips);
+            renderer->SetTarget(target);
+            break;
+        }
+        case Op::TargetPop: {
+            if (_targets.empty()) break;
+            Flush(renderer);
+            _clips.swap(_targets.back().clipsOutside);
+            _targets.pop_back();
+            if (_targets.empty()) {
+                renderer->ResetTarget();
+            } else {
+                CanvasTarget target = _targets.back().target;
+                target.clear = false;
+                renderer->SetTarget(target);
+            }
+            break;
+        }
+        case Op::Shader: {
+            Flush(renderer);
+            CanvasShaderDraw& draw = _shaderDraw;
+            draw.shader = *word++;
+            renderer->SetBlendMode(static_cast<BlendMode>(*word++));
+            draw.topology = static_cast<PrimitiveTopology>(*word++);
+            draw.indexBuffer = *word++;
+            draw.wideIndices = *word++ != 0;
+            draw.first = *word++;
+            draw.count = *word++;
+            draw.instances = *word++;
+            draw.attributes.resize(*word++);
+            for (CanvasAttribute& attribute : draw.attributes) {
+                attribute.location = *word++;
+                attribute.buffer = *word++;
+                attribute.format = static_cast<CanvasAttributeFormat>(*word++);
+                attribute.stride = *word++;
+                attribute.offset = *word++;
+                attribute.perInstance = *word++ != 0;
+            }
+            const uint32_t words = *word++;
+            draw.values.assign(word, word + words);
+            word += words;
+            renderer->DrawShader(draw);
+            break;
+        }
         default:
             ENGINE_LOG("Stage: unknown operation in the display list");
             word = end;

@@ -1,7 +1,7 @@
 # @atmospheric/js
 
 The engine as a JavaScript library. The 2D side has the API of [PixiJS 8](https://pixijs.com): `Application`,
-`Container`, `Sprite`, `Graphics`, `Text`, `Assets`, `Ticker`, pointer events. What PixiJS does not have comes
+`Container`, `Sprite`, `Graphics`, `Text`, `Mesh`, filters, shaders, `RenderTexture`, `Assets`, `Ticker`, pointer events. What PixiJS does not have comes
 on top: a 3D world behind the stage, physics, sound and keyboard input.
 
 It is to JavaScript what `frontends/lua` is to Lua: a layer that hands the engine's own objects to the language. The
@@ -73,6 +73,25 @@ also runs on hosts that cannot set headers.
 
 `app.init({ preference: 'webgpu' })` uses WebGPU where the browser has it; otherwise WebGL 2 is used.
 
+## Filters, shaders and textures to draw into
+
+They work as in PixiJS, with the same names for what a shader is given (`uTexture`, `uInputSize`, `uOutputFrame`,
+`uTransformMatrix`, …), so that shaders written for it run unchanged: GLSL with WebGL, WGSL with WebGPU. A shader that
+should run on both brings both.
+
+```js
+import { BlurFilter, Filter, RenderTexture } from '@atmospheric/js';
+
+bunny.filters = [new BlurFilter({ strength: 4 }), Filter.from({ gl: { vertex, fragment }, gpu, resources })];
+
+const picture = RenderTexture.create({ width: 200, height: 100 });
+app.renderer.render({ container: scene, target: picture });
+const crate = world.createMaterial({ map: picture }); // on the stage or in the world
+```
+
+`BlurFilter`, `ColorMatrixFilter`, `DisplacementFilter`, `NoiseFilter` and `AlphaFilter` are included. They run over the
+stage; effects over the world are `world.setPostProcess`.
+
 ## What PixiJS does not have
 
 | | |
@@ -89,10 +108,14 @@ The world is y up, in metres; the camera looks along −z; angles are in radians
 
 These warn in the console once, throw an error that says so, or are not exported at all:
 
-- **Filters and your own shaders.** `filters` is accepted and ignored. The world has `setPostProcess`.
-- **Masks by alpha.** A sprite as a mask cuts out its rectangle, a `Graphics` its exact shape.
-- **Drawing into textures**: `RenderTexture`, `renderer.generateTexture`. (`cacheAsTexture` is accepted and changes nothing.)
-- **Blend modes** other than `normal`, `add`, `multiply`, `screen` and `none`.
+- **What lies behind a filter** (`blendRequired`, `uBackTexture`), and the blend modes made with it: there are
+  `normal`, `add`, `multiply`, `screen`, `erase` and `none`.
+- **Uniform blocks in GLSL and storage buffers in WGSL.** Uniforms on their own, arrays of them, textures and WGSL's
+  uniform blocks all work.
+- **Depth and culling** in a `State`, and `BindGroup`s (`groups`): give a shader `resources`.
+- **Smooth edges in textures that are drawn into**: `antialias` of filters and of `RenderTexture` changes nothing. A
+  higher `resolution` does.
+- **`addressMode`** on a sprite's texture. Shaders follow it.
 - **Styles for tags** in a text.
 - **`antialias` with WebGPU**: the edges of shapes on the stage stay hard.
 
@@ -112,7 +135,7 @@ npm run test:browser
 
 needs the modules and a Chromium (`npx playwright install chromium`, or `CHROMIUM_PATH`). It draws the same scenes with
 PixiJS and with every module that is there and compares the pictures, then tries pointer, keys, physics, sound,
-resizing and the Vite plugin. The pictures are left in `test/browser/out/`.
+resizing, reading pictures back and the Vite plugin. The pictures are left in `test/browser/out/`.
 
 ## Inside
 
@@ -121,4 +144,5 @@ resizing and the Vite plugin. The pictures are left in `test/browser/out/`.
 | `bindings/` | The engine's classes for JavaScript (embind), file by file like `frontends/lua/bindings` |
 | `js_application.*` | An `Application` that the browser's loop drives |
 | `stage_drawable.*`, `clip.*` | Draw the stage. Every frame `src/renderer/DisplayList.ts` writes it as one block of numbers, so that not every sprite is a call into WebAssembly |
+| `CanvasShaders` in the engine | Compiles the shaders of the stage and draws with them, on both backends |
 | `src/` | The TypeScript side |

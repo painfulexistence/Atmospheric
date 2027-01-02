@@ -1167,6 +1167,10 @@ private:
 #endif
 
 public:
+    // Draws right now instead of with the next frame: into textures
+    // (BatchRenderer2D::SetTarget) only. Call it between frames.
+    void DrawCanvas(const std::function<void(BatchRenderer2D*)>& draw);
+
     BatchRenderer2D* GetBatchRenderer() const {
         return m_BatchRenderer.get();
     }

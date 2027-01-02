@@ -1,26 +1,33 @@
 import { describe, expect, it } from 'vitest';
-import { Container, Graphics, Sprite, Texture, TextureSource } from '../../src/index.js';
+import { AlphaFilter, BlurFilter, Container, FilterSystem, Graphics, Sprite, Texture, TextureSource } from '../../src/index.js';
 import { Matrix } from '../../src/maths/Matrix.js';
 import { DisplayList } from '../../src/renderer/DisplayList.js';
 import type { Renderer } from '../../src/renderer/Renderer.js';
 
 // What the engine's StageDrawable reads (see stage_drawable.hpp).
-const NAMES = { 1: 'quad', 2: 'geometry', 3: 'push', 4: 'pop' } as Record<number, string>;
+const NAMES = { 1: 'quad', 2: 'geometry', 3: 'push', 4: 'pop', 5: 'target', 6: 'end', 7: 'shader' } as Record<number, string>;
 
 interface Operation {
     name: string;
     blend?: number;
     color?: string;
     xy?: number[];
+    size?: number[];
 }
 
 function read(root: Container): Operation[] {
     const renderer = {
+        name: 'webgl',
         resolution: 1,
         _textureId: (source: TextureSource) => source.uid,
+        _targetId: (source: TextureSource) => source.uid,
         _geometryId: () => 7,
+        _bufferId: () => 8,
+        _compiled: () => ({ id: 9, uniforms: [], bindings: [], inputs: { aPosition: { location: 0 } } }),
     } as unknown as Renderer;
-    const list = new DisplayList(renderer, new Matrix());
+    Object.assign(renderer, { filter: new FilterSystem(renderer) });
+    const list = new DisplayList(renderer);
+    list.begin(480, 320, 1);
     root._render(list, new Matrix(), 0xffffff, 1, 'normal');
     const words = list.data;
     const floats = new Float32Array(words.buffer, words.byteOffset, words.length);
@@ -40,8 +47,16 @@ function read(root: Container): Operation[] {
             const pieces = words[at + 2]!;
             at += 3;
             for (let i = 0; i < pieces; i++) at += 1 + words[at]! * 2;
-        } else if (operation.name === 'pop') {
+        } else if (operation.name === 'pop' || operation.name === 'end') {
             at += 1;
+        } else if (operation.name === 'target') {
+            operation.size = [...words.subarray(at + 2, at + 4)];
+            operation.xy = [...floats.subarray(at + 9, at + 13)];
+            at += 13;
+        } else if (operation.name === 'shader') {
+            operation.blend = words[at + 2];
+            at += 10 + words[at + 9]! * 6;
+            at += 1 + words[at]!;
         } else {
             throw new Error(operation.name);
         }
@@ -88,6 +103,55 @@ describe('the display list', () => {
         expect(read(parent).map(({ name }) => name)).toEqual(['push', 'quad', 'pop']);
         sprite.mask = null;
         expect(read(parent).map(({ name }) => name)).toEqual(['quad', 'geometry']);
+    });
+
+    it('draws what is filtered apart, as large as it has to be', () => {
+        const sprite = new Sprite({ texture, x: 100.5, y: 315, blendMode: 'add' });
+        sprite.filters = [new AlphaFilter({ padding: 3 }), new AlphaFilter({ blendMode: 'multiply' })];
+        const operations = read(sprite);
+        expect(operations.map(({ name }) => name)).toEqual(['target', 'quad', 'end', 'target', 'shader', 'end', 'shader']);
+        // Whole pixels, no more than the canvas shows, and then the padding.
+        expect(operations[0]).toMatchObject({ size: [17, 11], xy: [97, 312, 17, 11] });
+        expect(operations[6]!.blend).toBe(7);
+        sprite.filters[0]!.enabled = false;
+        expect(read(sprite).map(({ name }) => name)).toEqual(['target', 'quad', 'end', 'shader']);
+        sprite.x = 1000;
+        expect(read(sprite).map(({ name }) => name)).toEqual(['quad']);
+    });
+
+    it('cuts the picture of a filter, and not what goes into it', () => {
+        const parent = new Container();
+        const sprite = new Sprite({ texture, filters: new AlphaFilter() });
+        const mask = new Graphics().rect(0, 0, 5, 5).fill(0xffffff);
+        parent.addChild(sprite, mask);
+        sprite.mask = mask;
+        expect(read(parent).map(({ name }) => name)).toEqual(
+            // in the texture, through the shader into another, and that one under the mask
+            ['push', 'target', 'quad', 'end', 'target', 'shader', 'end', 'quad', 'pop'],
+        );
+    });
+
+    it('takes a sprite as a mask for a picture, and a plain one for a shape', () => {
+        const parent = new Container();
+        const sprite = new Sprite(texture);
+        const mask = new Sprite(new Texture({ source: new TextureSource({ width: 10, height: 10 }) }));
+        parent.addChild(sprite, mask);
+        sprite.mask = mask;
+        expect(read(parent).map(({ name }) => name)).toEqual(['target', 'quad', 'end', 'shader']);
+        mask.texture = Texture.WHITE;
+        expect(read(parent).map(({ name }) => name)).toEqual(['push', 'quad', 'pop']);
+    });
+
+    it('draws a cached branch once', () => {
+        const parent = new Container();
+        parent.addChild(new Sprite(texture), new Sprite({ texture, x: 5, filters: new BlurFilter({ strength: 0 }) }));
+        parent.cacheAsTexture(true);
+        expect(read(parent)[0]).toMatchObject({ name: 'target', size: [15, 10] });
+        expect(read(parent).map(({ name }) => name)).toEqual(['quad']);
+        parent.updateCacheTexture();
+        expect(read(parent).length).toBeGreaterThan(1);
+        parent.cacheAsTexture(false);
+        expect(parent.isCachedAsTexture).toBe(false);
     });
 
     it('grows for a large scene', () => {

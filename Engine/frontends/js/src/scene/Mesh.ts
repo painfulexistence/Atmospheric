@@ -1,10 +1,14 @@
-import { Bounds } from '../maths/Bounds.js';
-import type { Matrix } from '../maths/Matrix.js';
+import type { Bounds } from '../maths/Bounds.js';
+import { Matrix } from '../maths/Matrix.js';
 import type { PointData } from '../maths/Point.js';
-import type { DisplayList } from '../renderer/DisplayList.js';
-import { Geometry } from '../renderer/Geometry.js';
+import { Buffer, BufferUsage } from '../renderer/Buffer.js';
+import type { DisplayList, ListTarget } from '../renderer/DisplayList.js';
+import { Geometry, type Topology } from '../renderer/Geometry.js';
+import type { Shader } from '../renderer/Shader.js';
+import { State } from '../renderer/State.js';
+import { UniformGroup } from '../renderer/UniformGroup.js';
+import type { Given } from '../renderer/encodeShader.js';
 import { Texture } from '../textures/Texture.js';
-import { warnOnce } from '../utils.js';
 import { type BlendMode, type ContainerOptions, applyOptions } from './Container.js';
 import { ViewContainer } from './ViewContainer.js';
 
@@ -12,47 +16,95 @@ export interface MeshGeometryOptions {
     positions?: Float32Array;
     uvs?: Float32Array;
     indices?: Uint32Array;
+    topology?: Topology;
 }
 
 /** Triangles to draw a texture with. Call `update()` after moving their corners. */
 export class MeshGeometry extends Geometry {
-    constructor({ positions, uvs, indices }: MeshGeometryOptions = {}) {
-        const corners = positions ?? new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
-        super(corners, uvs ?? new Float32Array(corners.length), indices ?? new Uint32Array([0, 1, 2, 0, 2, 3]));
-        if (!positions && !uvs) this.uvs = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+    constructor({ positions, uvs, indices, topology }: MeshGeometryOptions = {}) {
+        const square = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+        const corners = positions ?? square;
+        const vertex = (data: Float32Array): { buffer: Buffer; format: 'float32x2' } => ({
+            buffer: new Buffer({ data, usage: BufferUsage.VERTEX | BufferUsage.COPY_DST }),
+            format: 'float32x2',
+        });
+        super({
+            attributes: {
+                aPosition: vertex(corners),
+                aUV: vertex(uvs ?? (positions ? new Float32Array(corners.length) : square.slice())),
+            },
+            indexBuffer: indices ?? new Uint32Array([0, 1, 2, 0, 2, 3]),
+            topology,
+        });
+    }
+
+    get positions(): Float32Array {
+        return this.getBuffer('aPosition').data as Float32Array;
+    }
+    set positions(value: Float32Array) {
+        this.getBuffer('aPosition').data = value;
+    }
+    get uvs(): Float32Array {
+        return this.getBuffer('aUV').data as Float32Array;
+    }
+    set uvs(value: Float32Array) {
+        this.getBuffer('aUV').data = value;
+    }
+    get indices(): Uint32Array {
+        return this.indexBuffer!.data as Uint32Array;
+    }
+    set indices(value: Uint32Array) {
+        this.indexBuffer!.data = value;
     }
 }
 
-export interface MeshOptions extends ContainerOptions {
-    geometry: MeshGeometry;
+export interface MeshOptions<G extends Geometry = Geometry, S extends Shader = Shader> extends ContainerOptions {
+    geometry: G;
     texture?: Texture;
-    shader?: unknown;
+    /** Draws the geometry instead of showing the texture on it. */
+    shader?: S | null;
+    state?: State;
     roundPixels?: boolean;
 }
 
-export class Mesh<G extends MeshGeometry = MeshGeometry> extends ViewContainer {
+// What the shader of a mesh is told about where it is, under PixiJS's names.
+const globalUniforms = new UniformGroup({
+    uProjectionMatrix: { value: new Matrix(), type: 'mat3x3<f32>' },
+    uWorldTransformMatrix: { value: new Matrix(), type: 'mat3x3<f32>' },
+    uWorldColorAlpha: { value: new Float32Array([1, 1, 1, 1]), type: 'vec4<f32>' },
+    uResolution: { type: 'vec2<f32>' },
+});
+const localUniforms = new UniformGroup({
+    uTransformMatrix: { value: new Matrix(), type: 'mat3x3<f32>' },
+    uColor: { type: 'vec4<f32>' },
+    uRound: { value: 0, type: 'f32' },
+});
+const automatic: Record<string, UniformGroup> = { globalUniforms, localUniforms };
+
+/** A geometry drawn with a texture, or with a shader of the game's own. */
+export class Mesh<G extends Geometry = MeshGeometry, S extends Shader = Shader> extends ViewContainer {
     geometry: G;
     texture: Texture;
-    private readonly _bounds = new Bounds();
+    shader: S | null;
+    state: State;
 
-    constructor({ geometry, texture = Texture.WHITE, shader, ...options }: MeshOptions & { geometry: G }) {
+    constructor({ geometry, texture = Texture.WHITE, shader = null, state, ...options }: MeshOptions<G, S>) {
         super();
-        if (shader) warnOnce('A Mesh is drawn with its texture; shaders of your own are not supported.');
         this.geometry = geometry;
         this.texture = texture;
+        this.shader = shader;
+        this.state = state ?? State.for2d();
         applyOptions(this, options);
     }
 
     get bounds(): Bounds {
-        const { positions } = this.geometry;
-        this._bounds.clear().addVertexData(positions, 0, positions.length);
-        return this._bounds;
+        return this.geometry.bounds;
     }
 
     private get triangles(): number[][] {
-        const { positions, indices } = this.geometry;
+        const { positions, indices } = this.geometry._toStage();
         const out: number[][] = [];
-        for (let i = 0; i < indices.length; i += 3) {
+        for (let i = 0; i + 2 < indices.length; i += 3) {
             out.push([0, 1, 2].flatMap((k) => {
                 const at = indices[i + k]! * 2;
                 return [positions[at]!, positions[at + 1]!];
@@ -76,8 +128,35 @@ export class Mesh<G extends MeshGeometry = MeshGeometry> extends ViewContainer {
     }
 
     protected override drawSelf(list: DisplayList, world: Matrix, tint: number, alpha: number, blend: BlendMode): void {
-        const { geometry, texture } = this;
-        list.geometry(geometry, 0, geometry.indices.length, texture.source, world, tint, alpha, blend);
+        const { geometry, texture, shader, state } = this;
+        const mode = state.blend ? blend : 'none';
+        if (!shader) {
+            const triangles = geometry._toStage();
+            list.geometry(triangles, 0, triangles.indices.length, texture.source, world, tint, alpha, mode);
+            return;
+        }
+        list.shader(shader, geometry, mode, (target) => this.describe(list, target, world, tint, alpha));
+    }
+
+    private describe(list: DisplayList, target: ListTarget, world: Matrix, tint: number, alpha: number): Given {
+        const { scale } = target;
+        const width = target.width / scale;
+        const height = target.height / scale;
+        // OpenGL draws the first row of a texture at the bottom.
+        const up = target.source && list.renderer.name === 'webgl' ? 1 : -1;
+        const global = globalUniforms.uniforms;
+        global.uProjectionMatrix.set(2 / width, 0, 0, (2 * up) / height, -1, -up);
+        global.uProjectionMatrix.append(new Matrix(1, 0, 0, 1, -target.x / scale, -target.y / scale));
+        global.uResolution.set([width, height]);
+        const local = localUniforms.uniforms;
+        local.uTransformMatrix.copyFrom(world).scale(1 / scale, 1 / scale);
+        local.uColor.set([16, 8, 0].map((shift) => (((tint >> shift) & 255) / 255) * alpha));
+        local.uColor[3] = alpha;
+        local.uRound = this.roundPixels ? 1 : 0;
+        return {
+            uniforms: [globalUniforms, localUniforms],
+            find: ({ group, name }) => (group < 2 && !(name in this.shader!.resources) ? automatic[name] : undefined),
+        };
     }
 }
 
@@ -113,7 +192,7 @@ export class PlaneGeometry extends MeshGeometry {
     }
 }
 
-export interface MeshPlaneOptions extends Omit<MeshOptions, 'geometry'> {
+export interface MeshPlaneOptions extends Omit<MeshOptions, 'geometry' | 'shader'> {
     texture: Texture;
     verticesX?: number;
     verticesY?: number;

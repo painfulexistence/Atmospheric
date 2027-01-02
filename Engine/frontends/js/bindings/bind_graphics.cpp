@@ -30,6 +30,84 @@ static void DestroyTexture(uint32_t id) {
     GfxFactory::ReleaseTexture(TextureHandle(id));
 }
 
+static uint32_t CreateCanvasTexture(int width, int height, bool nearest) {
+    return GfxFactory::CreateCanvasTexture(width, height, nearest ? TextureFilter::Nearest : TextureFilter::Linear).id;
+}
+
+// Four 32-bit floats a pixel: data for shaders.
+static uint32_t CreateFloatTexture(uintptr_t pixels, int width, int height) {
+    return GfxFactory::UploadTextureRGBA32F(reinterpret_cast<const float*>(pixels), width, height);
+}
+
+static void ReadTexture(uint32_t id, int x, int y, int width, int height, uintptr_t out) {
+    GfxFactory::ReadTexture2D(TextureHandle(id), x, y, width, height, reinterpret_cast<uint8_t*>(out));
+}
+
+// ===== Shaders and their geometry (see canvas_shader.hpp) =====
+
+static CanvasShaders& GetShaders() {
+    return GetRenderer().GetBatchRenderer()->GetShaders();
+}
+
+// `slots` is for WebGPU: a flat list of kind, group and binding.
+static uint32_t CreateShader(
+    const std::string& vertex,
+    const std::string& vertexEntry,
+    const std::string& fragment,
+    const std::string& fragmentEntry,
+    val slots
+) {
+    CanvasShaderProps props{
+        .vertex = vertex, .fragment = fragment, .vertexEntry = vertexEntry, .fragmentEntry = fragmentEntry, .slots = {}
+    };
+    const auto words = emscripten::vecFromJSArray<uint32_t>(slots);
+    for (size_t i = 0; i + 2 < words.size(); i += 3) {
+        props.slots.push_back(
+            { .kind = static_cast<CanvasShaderSlot::Kind>(words[i]),
+              .name = {},
+              .group = words[i + 1],
+              .binding = words[i + 2] }
+        );
+    }
+    return GetShaders().CreateShader(props);
+}
+
+// OpenGL: what the program turned out to need.
+static val DescribeShader(uint32_t id) {
+    val slots = val::array();
+    for (const CanvasShaderSlot& slot : GetShaders().GetSlots(id)) {
+        val entry = val::object();
+        entry.set("kind", static_cast<uint32_t>(slot.kind));
+        entry.set("name", slot.name);
+        entry.set("type", static_cast<uint32_t>(slot.type));
+        entry.set("count", slot.count);
+        slots.call<void>("push", entry);
+    }
+    val attributes = val::object();
+    for (const auto& [name, location] : GetShaders().GetAttributes(id))
+        attributes.set(name, location);
+    val result = val::object();
+    result.set("slots", slots);
+    result.set("attributes", attributes);
+    return result;
+}
+
+static void DestroyShader(uint32_t id) {
+    GetShaders().DestroyShader(id);
+}
+
+static uint32_t CreateBuffer(bool forIndices) {
+    return GetShaders().CreateBuffer(forIndices);
+}
+
+static void UpdateBuffer(uint32_t id, uintptr_t data, size_t bytes) {
+    GetShaders().UpdateBuffer(id, reinterpret_cast<const void*>(data), bytes);
+}
+
+static void DestroyBuffer(uint32_t id) {
+    GetShaders().DestroyBuffer(id);
+}
+
 // ===== Stage (see stage_drawable.hpp) =====
 
 static uintptr_t ReserveDisplayList(size_t words) {
@@ -38,6 +116,12 @@ static uintptr_t ReserveDisplayList(size_t words) {
 
 static void CommitDisplayList(size_t words) {
     JsApplication::Get()->GetStage()->Commit(words);
+}
+
+static void DrawDisplayListNow(size_t words) {
+    StageDrawable* stage = JsApplication::Get()->GetStage();
+    stage->Commit(words);
+    stage->DrawNow();
 }
 
 static uint32_t CreateGeometry() {
@@ -155,6 +239,17 @@ EMSCRIPTEN_BINDINGS(atmospheric_graphics) {
 
     emscripten::function("setClearColor", &SetClearColor);
     emscripten::function("setSceneEnabled", &SetSceneEnabled);
+    emscripten::function("createCanvasTexture", &CreateCanvasTexture);
+    emscripten::function("createFloatTexture", &CreateFloatTexture);
+    emscripten::function("readTexture", &ReadTexture);
+    emscripten::function("createShader", &CreateShader);
+    emscripten::function("describeShader", &DescribeShader);
+    emscripten::function("destroyShader", &DestroyShader);
+    emscripten::function("createBuffer", &CreateBuffer);
+    emscripten::function("updateBuffer", &UpdateBuffer);
+    emscripten::function("destroyBuffer", &DestroyBuffer);
+    emscripten::function("drawDisplayListNow", &DrawDisplayListNow);
+
     emscripten::function("setSky", &SetSky);
     emscripten::function("setPostProcess", &SetPostProcess);
 

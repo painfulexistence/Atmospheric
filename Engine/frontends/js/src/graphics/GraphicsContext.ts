@@ -4,7 +4,7 @@ import { Bounds } from '../maths/Bounds.js';
 import { Matrix } from '../maths/Matrix.js';
 import { Point, type PointData } from '../maths/Point.js';
 import { Polygon } from '../maths/shapes.js';
-import { Geometry } from '../renderer/Geometry.js';
+import { StageGeometry } from '../renderer/StageGeometry.js';
 import type { Texture } from '../textures/Texture.js';
 import { uid } from '../utils.js';
 import {
@@ -63,7 +63,7 @@ export class GraphicsContext extends EventEmitter<{ update: [GraphicsContext]; d
     private moved = false;
     private _bounds: Bounds | null = null;
     private masks: number[][] | null = null;
-    private built: { geometry: Geometry; batches: GeometryBatch[]; pixel: number } | null = null;
+    private built: { geometry: StageGeometry; batches: GeometryBatch[]; pixel: number } | null = null;
     private stale = true;
 
     clone(): GraphicsContext {
@@ -385,10 +385,10 @@ export class GraphicsContext extends EventEmitter<{ update: [GraphicsContext]; d
     }
 
     /** The triangles; `pixel` is how wide a pixel of the screen is in this drawing's space. */
-    _build(pixel: number): { geometry: Geometry; batches: GeometryBatch[] } {
+    _build(pixel: number): { geometry: StageGeometry; batches: GeometryBatch[] } {
         const width = this.stale || !this.built || this.hasPixelLines ? pixel : this.built.pixel;
         if (!this.built || this.stale || this.built.pixel !== width) {
-            const geometry = this.built?.geometry ?? new Geometry();
+            const geometry = this.built?.geometry ?? new StageGeometry();
             this.built = { geometry, batches: buildGeometry(this.instructions, geometry, width), pixel: width };
             this.stale = false;
         }

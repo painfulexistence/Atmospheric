@@ -1,9 +1,8 @@
 import { EventEmitter } from 'eventemitter3';
 import { uid, warnOnce } from '../utils.js';
+import { type ScaleMode, TextureStyle, type TextureStyleOptions, type WrapMode } from './TextureStyle.js';
 
-export type ScaleMode = 'nearest' | 'linear';
 export type AlphaMode = 'no-premultiply-alpha' | 'premultiply-alpha-on-upload' | 'premultiplied-alpha';
-export type WrapMode = 'clamp-to-edge' | 'repeat' | 'mirror-repeat';
 
 export type TextureResource =
     | ImageBitmap
@@ -14,16 +13,16 @@ export type TextureResource =
     | VideoFrame
     | Uint8Array
     | Uint8ClampedArray
+    | Float32Array
     | null;
 
-export interface TextureSourceOptions<T = TextureResource> {
+export interface TextureSourceOptions<T = TextureResource> extends TextureStyleOptions {
     resource?: T;
     /** In points: pixels divided by `resolution`. Taken from the resource when left out. */
     width?: number;
     height?: number;
     resolution?: number;
-    scaleMode?: ScaleMode;
-    addressMode?: WrapMode;
+    style?: TextureStyle | TextureStyleOptions;
     alphaMode?: AlphaMode;
     format?: string;
     label?: string;
@@ -32,7 +31,7 @@ export interface TextureSourceOptions<T = TextureResource> {
     autoGarbageCollect?: boolean;
 }
 
-type Drawable = Exclude<TextureResource, Uint8Array | Uint8ClampedArray | null>;
+type Drawable = Exclude<TextureResource, Uint8Array | Uint8ClampedArray | Float32Array | null>;
 
 let scratch: OffscreenCanvas | null = null;
 
@@ -53,14 +52,13 @@ function readPixels(resource: Drawable, width: number, height: number): Uint8Cla
 
 /** Pixels on their way to the GPU, shared by every Texture cut from them. */
 export class TextureSource<T = TextureResource> extends EventEmitter {
-    static defaultOptions: { scaleMode: ScaleMode; resolution: number } = { scaleMode: 'linear', resolution: 1 };
+    static defaultOptions: { scaleMode?: ScaleMode; resolution: number } = { resolution: 1 };
 
     readonly uid = uid();
     label: string;
     uploadMethodId = 'unknown';
     destroyed = false;
     alphaMode: AlphaMode;
-    addressMode: WrapMode;
     format: string;
     /** Goes up with every change, so a renderer knows when to upload again. */
     version = 0;
@@ -69,15 +67,15 @@ export class TextureSource<T = TextureResource> extends EventEmitter {
     private _width = 1;
     private _height = 1;
     private _resolution: number;
-    private _scaleMode: ScaleMode;
+    private _style!: TextureStyle;
 
     constructor(public readonly options: TextureSourceOptions<T> = {}) {
         super();
         this.label = options.label ?? '';
         this._resource = (options.resource ?? null) as T;
         this._resolution = options.resolution ?? TextureSource.defaultOptions.resolution;
-        this._scaleMode = options.scaleMode ?? TextureSource.defaultOptions.scaleMode;
-        this.addressMode = options.addressMode ?? 'clamp-to-edge';
+        const { style, scaleMode = TextureSource.defaultOptions.scaleMode } = options;
+        this.style = style instanceof TextureStyle ? style : new TextureStyle({ ...options, scaleMode, ...style });
         this.alphaMode = options.alphaMode ?? 'premultiply-alpha-on-upload';
         this.format = options.format ?? 'rgba8unorm';
         if (options.width) this._width = options.width * this._resolution;
@@ -101,22 +99,38 @@ export class TextureSource<T = TextureResource> extends EventEmitter {
         this.update();
     }
 
-    /** A source wraps the style in PixiJS; here it is the same object. */
+    /** So that a source can stand where a texture is asked for. */
     get source(): this {
         return this;
     }
-    get style(): this {
-        return this;
+
+    get style(): TextureStyle {
+        return this._style;
+    }
+    set style(value: TextureStyle) {
+        if (value === this._style) return;
+        this._style?.off('change', this.onStyleChange, this);
+        this._style = value;
+        value.on('change', this.onStyleChange, this);
+        this.onStyleChange();
+    }
+
+    private onStyleChange(): void {
+        this.version++;
+        this.emit('styleChange', this);
     }
 
     get scaleMode(): ScaleMode {
-        return this._scaleMode;
+        return this._style.scaleMode;
     }
     set scaleMode(value: ScaleMode) {
-        if (value === this._scaleMode) return;
-        this._scaleMode = value;
-        this.version++;
-        this.emit('styleChange', this);
+        this._style.scaleMode = value;
+    }
+    get addressMode(): WrapMode {
+        return this._style.addressMode;
+    }
+    set addressMode(value: WrapMode) {
+        this._style.addressMode = value;
     }
 
     get width(): number {
@@ -187,11 +201,20 @@ export class TextureSource<T = TextureResource> extends EventEmitter {
         this.removeAllListeners();
     }
 
+    /** Whether this holds 32-bit floats, as data for shaders. */
+    get isFloat(): boolean {
+        return this._resource instanceof Float32Array;
+    }
+
     /** RGBA, colours multiplied by alpha: what the engine's blend modes expect. */
-    getPixels(): Uint8Array {
+    getPixels(): Uint8Array | Float32Array {
         const count = this._width * this._height * 4;
         const resource = this._resource as TextureResource;
         if (!resource) return new Uint8Array(count);
+        if (resource instanceof Float32Array) {
+            if (resource.length < count) throw new Error('Float textures need four numbers for every pixel (rgba32float)');
+            return resource.subarray(0, count);
+        }
 
         if (resource instanceof Uint8Array || resource instanceof Uint8ClampedArray) {
             const pixels = new Uint8Array(count);
@@ -208,7 +231,7 @@ export class TextureSource<T = TextureResource> extends EventEmitter {
             if (this.alphaMode === 'premultiply-alpha-on-upload') premultiply(pixels);
             return pixels;
         }
-        if (ArrayBuffer.isView(resource)) throw new Error('Only 8-bit texture data is supported');
+        if (ArrayBuffer.isView(resource)) throw new Error('Textures are made from 8-bit data or from 32-bit floats');
 
         const data = readPixels(resource, this._width, this._height);
         const pixels = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
@@ -235,18 +258,22 @@ function premultiply(pixels: Uint8Array): void {
     }
 }
 
-export class ImageSource extends TextureSource<Exclude<TextureResource, Uint8Array | Uint8ClampedArray | null>> {
+export class ImageSource extends TextureSource<Drawable> {
     override uploadMethodId = 'image';
 }
 
-export class BufferImageSource extends TextureSource<Uint8Array | Uint8ClampedArray> {
+type PixelData = Uint8Array | Uint8ClampedArray | Float32Array;
+
+export class BufferImageSource extends TextureSource<PixelData> {
     override uploadMethodId = 'buffer';
 
-    constructor(options: TextureSourceOptions<Uint8Array | Uint8ClampedArray | ArrayBuffer>) {
+    constructor(options: TextureSourceOptions<PixelData | ArrayBuffer>) {
         const data = options.resource;
-        super({ ...options, resource: data instanceof ArrayBuffer ? new Uint8Array(data) : data } as TextureSourceOptions<
-            Uint8Array | Uint8ClampedArray
-        >);
+        super({
+            ...options,
+            resource: data instanceof ArrayBuffer ? new Uint8Array(data) : data,
+            format: options.format ?? (data instanceof Float32Array ? 'rgba32float' : 'rgba8unorm'),
+        } as TextureSourceOptions<PixelData>);
     }
 }
 
@@ -295,7 +322,7 @@ function sourceFrom(input: TextureSourceOptions | TextureResource): TextureSourc
     const isOptions = !!input && typeof input === 'object' && 'resource' in input;
     const options = (isOptions ? input : { resource: input }) as TextureSourceOptions;
     const resource = options.resource;
-    if (resource instanceof Uint8Array || resource instanceof Uint8ClampedArray) {
+    if (ArrayBuffer.isView(resource)) {
         return new BufferImageSource(options as TextureSourceOptions<Uint8Array>) as unknown as TextureSource;
     }
     if (typeof HTMLVideoElement !== 'undefined' && resource instanceof HTMLVideoElement) {

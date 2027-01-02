@@ -1,6 +1,54 @@
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
 #include "gpu_pipeline.hpp"
 
+// Blend state — factor pairs mirror the GL ApplyBlendMode
+// (batch_renderer_2d.cpp) so the two backends composite identically.
+// Alpha channel uses (1, 1-src.a) except for Multiply / Screen where it
+// follows the color factors to keep the output alpha meaningful when the
+// result is later blended into another target.
+WGPUBlendState GpuBlendStateOf(GpuPipelineBuilder::Blend blend) {
+    WGPUBlendState blendState{};
+    blendState.color.operation = WGPUBlendOperation_Add;
+    blendState.alpha.operation = WGPUBlendOperation_Add;
+    switch (blend) {
+    case GpuPipelineBuilder::Blend::None:
+        break;// the pipeline leaves blending off
+    case GpuPipelineBuilder::Blend::Alpha:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
+        break;
+    case GpuPipelineBuilder::Blend::Additive:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_One };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One };
+        break;
+    case GpuPipelineBuilder::Blend::Multiply:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_Dst, WGPUBlendFactor_Zero };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_Dst, WGPUBlendFactor_Zero };
+        break;
+    case GpuPipelineBuilder::Blend::Screen:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrc };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrc };
+        break;
+    case GpuPipelineBuilder::Blend::Premultiplied:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
+        break;
+    case GpuPipelineBuilder::Blend::PremultipliedAdditive:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One };
+        break;
+    case GpuPipelineBuilder::Blend::PremultipliedMultiply:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_Dst, WGPUBlendFactor_OneMinusSrcAlpha };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
+        break;
+    case GpuPipelineBuilder::Blend::Erase:
+        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_OneMinusSrcAlpha };
+        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_OneMinusSrcAlpha };
+        break;
+    }
+    return blendState;
+}
+
 GpuPipeline GpuPipelineBuilder::build() {
     // Compile shader module
     WGPUShaderSourceWGSL wgslDesc{};
@@ -85,46 +133,7 @@ GpuPipeline GpuPipelineBuilder::build() {
     plDesc.bindGroupLayouts = layouts.empty() ? nullptr : layouts.data();
     WGPUPipelineLayout pipelineLayout = wgpuDeviceCreatePipelineLayout(_device, &plDesc);
 
-    // Blend state — factor pairs mirror the GL BatchRenderer2D::Flush switch
-    // (batch_renderer_2d.cpp) so the two backends composite identically.
-    // Alpha channel uses (1, 1-src.a) except for Multiply / Screen where it
-    // follows the color factors to keep the output alpha meaningful when the
-    // result is later blended into another target.
-    WGPUBlendState blendState{};
-    blendState.color.operation = WGPUBlendOperation_Add;
-    blendState.alpha.operation = WGPUBlendOperation_Add;
-    switch (_blend) {
-    case GpuPipelineBuilder::Blend::None:
-        break;// blendState unused (colorTarget.blend = nullptr below)
-    case GpuPipelineBuilder::Blend::Alpha:
-        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha };
-        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
-        break;
-    case GpuPipelineBuilder::Blend::Additive:
-        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_One };
-        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One };
-        break;
-    case GpuPipelineBuilder::Blend::Multiply:
-        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_Dst, WGPUBlendFactor_Zero };
-        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_Dst, WGPUBlendFactor_Zero };
-        break;
-    case GpuPipelineBuilder::Blend::Screen:
-        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrc };
-        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrc };
-        break;
-    case GpuPipelineBuilder::Blend::Premultiplied:
-        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
-        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
-        break;
-    case GpuPipelineBuilder::Blend::PremultipliedAdditive:
-        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One };
-        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One };
-        break;
-    case GpuPipelineBuilder::Blend::PremultipliedMultiply:
-        blendState.color = { WGPUBlendOperation_Add, WGPUBlendFactor_Dst, WGPUBlendFactor_OneMinusSrcAlpha };
-        blendState.alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
-        break;
-    }
+    const WGPUBlendState blendState = GpuBlendStateOf(_blend);
 
     WGPUColorTargetState colorTarget{};
     colorTarget.format = _colorFmt;

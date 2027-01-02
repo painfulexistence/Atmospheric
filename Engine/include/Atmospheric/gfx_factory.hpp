@@ -91,6 +91,17 @@ public:
     // w*h*4 floats, row-major.
     static uint32_t UploadTextureRGBA16F(const float* rgba, int w, int h);
 
+    // A transparent RGBA texture to draw into (BatchRenderer2D::SetTarget), and to
+    // draw with like any other. UpdateTexture2D must not be used on it.
+    static TextureHandle CreateCanvasTexture(int w, int h, TextureFilter filter = TextureFilter::Linear);
+
+    // OpenGL: a framebuffer that draws into an RGBA texture. It goes with the texture.
+    static uint32_t GetFramebuffer(TextureHandle id);
+
+    // Copies part of an RGBA texture out, rows from the top, and waits for it: for
+    // saving pictures, not for every frame.
+    static void ReadTexture2D(TextureHandle id, int x, int y, int w, int h, uint8_t* out);
+
     // Filter hint recorded for a texture at upload time. Returns Linear for
     // unknown IDs. Consulted by GPUCanvasPass to pick its sampler; on GL the
     // filter is already baked into the texture, so callers rarely need this.
@@ -151,6 +162,7 @@ public:
 #endif
 
 private:
+    static std::unordered_map<uint32_t, uint32_t> _framebuffers;// by texture
     static GfxBackend _backend;
     static TextureCompressionFormat _compressionFormat;
 

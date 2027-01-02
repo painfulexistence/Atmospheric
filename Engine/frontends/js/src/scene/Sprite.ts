@@ -106,6 +106,10 @@ export class Sprite extends AnchoredView {
         this._height = _height;
     }
 
+    override get _isPictureMask(): boolean {
+        return this._texture !== Texture.WHITE; // that one is a plain rectangle
+    }
+
     protected override drawSelf(list: DisplayList, world: Matrix, tint: number, alpha: number, blend: BlendMode): void {
         const texture = this._texture;
         if (texture === Texture.EMPTY || texture.destroyed) return;

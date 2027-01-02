@@ -229,6 +229,7 @@ set(SOURCES
     src/ui_page_component.cpp
     src/batch_geometry.cpp
     src/batch_renderer_2d.cpp
+    src/canvas_shader.cpp
     src/physics_subsystem_2d.cpp
     src/rigidbody_2d_component.cpp
     src/mesh_builder.cpp

@@ -218,6 +218,167 @@ for (const { backend, isolated, build } of setups) {
             expect(await page.evaluate(() => document.querySelector('input')!.value)).toBe('bad');
         });
 
+        it('reads pictures back', async () => {
+            const result = await page.evaluate(async () => {
+                const drawing = new PIXI.Container();
+                drawing.addChild(
+                    new PIXI.Graphics().rect(0, 0, 2, 1).fill(0xff0000),
+                    new PIXI.Graphics().rect(0, 1, 2, 1).fill({ color: 0x00ff00, alpha: 0.5 }),
+                );
+                const { extract } = app.renderer;
+                const { pixels, width, height } = extract.pixels(drawing);
+                const canvas = extract.canvas({ target: drawing, resolution: 2 });
+                const below = canvas.getContext('2d')!.getImageData(1, 3, 1, 1).data;
+                const image = await extract.image(drawing);
+                // A texture of a picture, and only the part in its frame.
+                const own = document.createElement('canvas');
+                own.width = own.height = 4;
+                const context = own.getContext('2d')!;
+                context.fillStyle = '#0000ff';
+                context.fillRect(2, 2, 2, 2);
+                const { source } = PIXI.Texture.from(own);
+                const part = new PIXI.Texture({ source, frame: new PIXI.Rectangle(1, 2, 2, 1) });
+                return {
+                    pixels: [...pixels],
+                    size: [width, height, canvas.width, canvas.height, image.width, image.height],
+                    below: [...below],
+                    part: [...extract.pixels(part).pixels],
+                    url: (await extract.base64({ target: drawing, format: 'webp' })).slice(0, 15),
+                };
+            });
+            expect(result.size).toEqual([2, 2, 4, 4, 2, 2]);
+            expect(result.pixels.slice(0, 8)).toEqual([255, 0, 0, 255, 255, 0, 0, 255]);
+            // Multiplied by alpha in what is read, and not in a canvas.
+            for (const [i, value] of [0, 128, 0, 128].entries()) {
+                expect(Math.abs(result.pixels[8 + i]! - value)).toBeLessThanOrEqual(1);
+            }
+            expect(result.below[1]).toBeGreaterThan(250);
+            expect(result.part).toEqual([0, 0, 0, 0, 0, 0, 255, 255]);
+            expect(result.url).toBe('data:image/webp');
+        });
+
+        it('draws filters as they are now, over a 3D world as well', async () => {
+            await page.evaluate(() => {
+                const colors = new PIXI.ColorMatrixFilter();
+                // A filter of several passes: it runs the other one twice.
+                class Twice extends PIXI.Filter {
+                    override apply(...[system, input, output, clear]: Parameters<Atmos.Filter['apply']>): void {
+                        const between = PIXI.TexturePool.getSameSizeTexture(input);
+                        system.applyFilter(colors, input, between, true);
+                        system.applyFilter(colors, between, output, clear);
+                        PIXI.TexturePool.returnTexture(between);
+                    }
+                }
+                const square = new PIXI.Graphics().rect(0, 0, 40, 40).fill(0xffffff);
+                square.filters = [new Twice()];
+                app.stage.addChild(square);
+                Object.assign(window, { colors, square });
+                colors.brightness(0.5);
+                app.render();
+            });
+            const isNear = (color: number[], grey: number): void => {
+                for (const value of color) expect(Math.abs(value - grey)).toBeLessThanOrEqual(2);
+            };
+            type Mine = { colors: Atmos.ColorMatrixFilter; square: Atmos.Graphics };
+            isNear(await pixel(20, 20), 64);
+            const beside = await pixel(60, 20);
+            await page.evaluate(() => {
+                (window as never as Mine).colors.brightness(0.8);
+                app.render();
+            });
+            isNear(await pixel(20, 20), 163);
+            await page.evaluate(() => {
+                const { square } = window as never as Mine;
+                square.filters = [Object.assign(new PIXI.ColorMatrixFilter(), { enabled: false })];
+                square.alpha = 0;
+                app.render();
+                square.alpha = 1;
+                app.render();
+            });
+            isNear(await pixel(20, 20), 255);
+            await page.evaluate(() => {
+                (window as never as Mine).square.filters = null;
+                app.render();
+            });
+            expect(await pixel(60, 20)).toEqual(beside);
+            await clear();
+        });
+
+        it('follows changes to buffers and textures a shader uses', async () => {
+            await page.evaluate(() => {
+                const vertex = `in vec2 aPosition; uniform mat3 uProjectionMatrix; uniform mat3 uTransformMatrix;
+                    void main() { gl_Position = vec4((uProjectionMatrix * uTransformMatrix * vec3(aPosition, 1.0)).xy, 0.0, 1.0); }`;
+                const fragment = `out vec4 finalColor; uniform sampler2D uPicture; uniform float uGreen;
+                    void main() { finalColor = texture(uPicture, vec2(0.5)) + vec4(0.0, uGreen, 0.0, 0.0); }`;
+                const source = `
+                    struct Global { uProjectionMatrix: mat3x3<f32>, rest: array<vec4<f32>, 5> }
+                    struct Mine { uGreen: f32 }
+                    @group(0) @binding(0) var<uniform> globalUniforms: Global;
+                    @group(1) @binding(0) var<uniform> localUniforms: mat3x3<f32>;
+                    @group(2) @binding(0) var uPicture: texture_2d<f32>;
+                    @group(2) @binding(1) var uSampler: sampler;
+                    @group(2) @binding(2) var<uniform> mine: Mine;
+                    @vertex fn v(@location(0) aPosition: vec2f) -> @builtin(position) vec4f {
+                        return vec4((globalUniforms.uProjectionMatrix * localUniforms * vec3(aPosition, 1.0)).xy, 0.0, 1.0);
+                    }
+                    @fragment fn f() -> @location(0) vec4f {
+                        return textureSample(uPicture, uSampler, vec2(0.5)) + vec4(0.0, mine.uGreen, 0.0, 0.0);
+                    }`;
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 4;
+                const context = canvas.getContext('2d')!;
+                context.fillStyle = '#ff0000';
+                context.fillRect(0, 0, 4, 4);
+                const picture = PIXI.Texture.from(canvas).source;
+                const shader = PIXI.Shader.from({
+                    gl: { vertex, fragment },
+                    gpu: { vertex: { source, entryPoint: 'v' }, fragment: { source, entryPoint: 'f' } },
+                    resources: { uPicture: picture, uSampler: picture.style, mine: { uGreen: { value: 0, type: 'f32' } } },
+                });
+                const positions = new PIXI.Buffer({
+                    data: new Float32Array([0, 0, 40, 0, 40, 40, 0, 0, 40, 40, 0, 40]),
+                    usage: PIXI.BufferUsage.VERTEX | PIXI.BufferUsage.COPY_DST,
+                });
+                const geometry = new PIXI.Geometry({ attributes: { aPosition: positions } });
+                app.stage.addChild(new PIXI.Mesh({ geometry, shader }));
+                app.render();
+                context.fillStyle = '#0000ff';
+                context.fillRect(0, 0, 4, 4);
+                picture.update();
+                shader.resources.mine.uniforms.uGreen = 1;
+                for (let i = 0; i < 12; i += 2) (positions.data as Float32Array)[i]! += 100;
+                positions.update();
+                app.render();
+            });
+            expect(await pixel(120, 20)).toEqual([0, 255, 255]);
+            expect(await pixel(20, 20)).not.toEqual([255, 0, 0]);
+            await clear();
+        });
+
+        it('lets go of what it drew into', async () => {
+            const counts = await page.evaluate(() => {
+                const own = app.renderer as never as Record<'textures' | 'buffers', Map<number, unknown>>;
+                const before = own.textures.size;
+                const sprite = new PIXI.Sprite();
+                app.stage.addChild(sprite);
+                for (let i = 0; i < 30; i++) {
+                    const drawing = new PIXI.Graphics().rect(0, 0, 20 + i, 20).fill(0x00ff00);
+                    sprite.texture = app.renderer.generateTexture(drawing);
+                    drawing.destroy();
+                    app.render();
+                    // Resized and gone while the frame that shows it may still be on its way.
+                    (sprite.texture as Atmos.RenderTexture).resize(30, 30);
+                    if (i < 29) sprite.texture.destroy(true);
+                }
+                app.stage.removeChildren();
+                sprite.texture.destroy(true);
+                PIXI.TexturePool.clear();
+                app.render();
+                return [before, own.textures.size];
+            });
+            expect(counts[1]).toBeLessThanOrEqual(counts[0]!);
+        });
+
         it('plays a sound', async () => {
             const result = await page.evaluate(async () => {
                 // Half a second of silence, as a WAV.

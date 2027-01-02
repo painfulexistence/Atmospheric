@@ -22,6 +22,14 @@ export {
     FederatedWheelEvent,
 } from './events/FederatedEvent.js';
 
+export { AlphaFilter } from './filters/AlphaFilter.js';
+export { BlurFilter, type BlurFilterOptions, BlurFilterPass } from './filters/BlurFilter.js';
+export { type ColorMatrix, ColorMatrixFilter } from './filters/ColorMatrixFilter.js';
+export { DisplacementFilter, type DisplacementFilterOptions } from './filters/DisplacementFilter.js';
+export { Filter, type FilterOptions } from './filters/Filter.js';
+export { FilterSystem, type RenderSurface } from './filters/FilterSystem.js';
+export { NoiseFilter } from './filters/NoiseFilter.js';
+
 export { FillGradient, FillPattern } from './graphics/FillStyle.js';
 export type {
     ColorStop,
@@ -42,13 +50,28 @@ export { Circle, Ellipse, Polygon, Rectangle, RoundedRectangle, type ShapePrimit
 export const DEG_TO_RAD = Math.PI / 180;
 export const RAD_TO_DEG = 180 / Math.PI;
 
-export { Renderer, RendererType } from './renderer/Renderer.js';
+export { Buffer, BufferUsage, type TypedArray } from './renderer/Buffer.js';
+export { ExtractSystem, type ExtractOptions, type GenerateTextureOptions } from './renderer/Extract.js';
+export {
+    type Attribute,
+    type AttributeOption,
+    Geometry,
+    type GeometryOptions,
+    type Topology,
+    type VertexFormat,
+} from './renderer/Geometry.js';
+export { GlProgram, type GlProgramOptions, GpuProgram, type GpuProgramOptions } from './renderer/programs.js';
+export { Shader, type ShaderOptions, type ShaderResources } from './renderer/Shader.js';
+export { State } from './renderer/State.js';
+export { type UniformData, UniformGroup } from './renderer/UniformGroup.js';
+export { type RenderOptions, Renderer, RendererType } from './renderer/Renderer.js';
 
 export { AnimatedSprite, type AnimatedSpriteFrames, type FrameObject } from './scene/AnimatedSprite.js';
 export { Container } from './scene/Container.js';
 export type {
     BlendMode,
     BlendMode as BLEND_MODES,
+    CacheAsTextureOptions,
     ContainerEvents,
     ContainerOptions,
     Cursor,
@@ -67,12 +90,14 @@ export { CanvasTextMetrics } from './text/CanvasTextMetrics.js';
 export { BitmapText, Text, type TextOptions, type TextString } from './text/Text.js';
 export { type TextDropShadow, TextStyle, type TextStyleOptions } from './text/TextStyle.js';
 
+export { RenderTexture, type RenderTextureOptions } from './textures/RenderTexture.js';
 export { Texture, type TextureOptions, type TextureSourceLike, type UVs } from './textures/Texture.js';
+export { type PooledTextureOptions, TexturePool } from './textures/TexturePool.js';
+export { type ScaleMode as SCALE_MODE, TextureStyle, type TextureStyleOptions } from './textures/TextureStyle.js';
 export {
     BufferImageSource,
     CanvasSource,
     ImageSource,
-    type ScaleMode as SCALE_MODE,
     TextureSource,
     type TextureSourceOptions,
     VideoSource,

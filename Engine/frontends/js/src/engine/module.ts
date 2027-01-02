@@ -105,8 +105,27 @@ export interface EngineModule {
     createTexture(pixels: number, width: number, height: number, nearest: boolean): number;
     updateTexture(id: number, pixels: number, width: number, height: number): void;
     destroyTexture(id: number): void;
+    createCanvasTexture(width: number, height: number, nearest: boolean): number;
+    createFloatTexture(pixels: number, width: number, height: number): number;
+    readTexture(id: number, x: number, y: number, width: number, height: number, out: number): void;
     reserveDisplayList(words: number): number;
     commitDisplayList(words: number): void;
+    drawDisplayListNow(words: number): void;
+    createShader(
+        vertex: string,
+        vertexEntry: string,
+        fragment: string,
+        fragmentEntry: string,
+        slots: number[],
+    ): number;
+    describeShader(id: number): {
+        slots: { kind: number; name: string; type: number; count: number }[];
+        attributes: Record<string, number>;
+    };
+    destroyShader(id: number): void;
+    createBuffer(forIndices: boolean): number;
+    updateBuffer(id: number, data: number, bytes: number): void;
+    destroyBuffer(id: number): void;
     createGeometry(): number;
     setGeometry(
         id: number,

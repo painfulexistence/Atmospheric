@@ -8,6 +8,8 @@
 
 // Forward declarations
 class ShaderProgram;
+class CanvasShaders;
+struct CanvasShaderDraw;
 
 // Blend modes for 2D rendering
 enum class BlendMode {
@@ -20,6 +22,20 @@ enum class BlendMode {
     // Additive and Multiply for colours already multiplied by their alpha.
     PremultipliedAdditive,// (ONE, ONE)
     PremultipliedMultiply,// (DST_COLOR, ONE_MINUS_SRC_ALPHA)
+    Erase,// Takes away what is there (ZERO, ONE_MINUS_SRC_ALPHA)
+};
+
+// Where 2D drawing goes: into a texture from GfxFactory::CreateCanvasTexture, or,
+// without one, to what the pass draws on.
+struct CanvasTarget {
+    uint32_t textureID = 0;
+    // The rectangle, in the coordinates of what is drawn, that fills the used part
+    // of the texture. Its top edge lands on the first row.
+    glm::vec2 origin = glm::vec2(0.0f);
+    glm::vec2 extent = glm::vec2(1.0f);
+    glm::ivec2 size = glm::ivec2(1);// the used part, in pixels from the first row
+    bool clear = false;// the whole texture, before drawing
+    glm::vec4 clearColor = glm::vec4(0.0f);// multiplied by its alpha
 };
 
 struct BatchVertex {
@@ -40,6 +56,10 @@ struct BatchDrawCommand {
     // path applies blend via glBlendFunc state; on WebGPU the whole state
     // lives in the pipeline object, so it has to travel with the command.
     BlendMode blendMode = BlendMode::Alpha;
+    // Set on commands that are not triangles: go on with another target, or draw
+    // with a shader of the game's own.
+    std::shared_ptr<const CanvasTarget> target;
+    std::shared_ptr<const CanvasShaderDraw> shader;
 };
 
 struct BatchStats {
@@ -54,6 +74,7 @@ struct BatchStats {
 class CanvasPass;
 class WorldCanvasPass;
 class UIPass;
+class Renderer;
 
 class BatchRenderer2D {
 public:
@@ -70,6 +91,18 @@ public:
     // Blend mode control
     void SetBlendMode(BlendMode mode);
     BlendMode GetBlendMode() const;
+
+    // Draws into a texture from here on, until ResetTarget() goes back to what the
+    // pass draws on. Everything stays in the order it was called in, so a texture
+    // can be drawn into and used right after.
+    void SetTarget(const CanvasTarget& target);
+    void ResetTarget();
+
+    // Shaders and vertex buffers of the game's own.
+    CanvasShaders& GetShaders();
+    // Draws with one of them, in the current blend mode and target. The shader
+    // works out its positions itself: nothing is transformed for it.
+    void DrawShader(const CanvasShaderDraw& draw);
 
     // Primitives
     void DrawQuad(const glm::vec2& position, const glm::vec2& size, const glm::vec4& color);
@@ -160,8 +193,14 @@ public:
     std::vector<BatchDrawCommand> DrainToCommands();
 
 private:
+    // What the pass draws on (OpenGL).
+    struct Output {
+        uint32_t framebuffer = 0;
+        glm::ivec2 size = glm::ivec2(0);
+    };
+
     // Called by RenderPasses only (friend classes)
-    void BeginBatch(const glm::mat4& viewProj, BlendMode blendMode = BlendMode::Alpha);
+    void BeginBatch(const glm::mat4& viewProj, const Output& output, BlendMode blendMode = BlendMode::Alpha);
     void EndBatch();
 
     void StartBatch();
@@ -177,4 +216,5 @@ private:
     friend class CanvasPass;
     friend class WorldCanvasPass;
     friend class UIPass;
+    friend class Renderer;
 };

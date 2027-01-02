@@ -1,7 +1,7 @@
 import earcut from 'earcut';
 import { Matrix } from '../maths/Matrix.js';
 import { Polygon } from '../maths/shapes.js';
-import type { Geometry } from '../renderer/Geometry.js';
+import type { StageGeometry } from '../renderer/StageGeometry.js';
 import { Texture } from '../textures/Texture.js';
 import type { TextureSource } from '../textures/TextureSource.js';
 import { type ConvertedFillStyle, type ConvertedStrokeStyle, FillGradient } from './FillStyle.js';
@@ -231,7 +231,7 @@ function repeatTexture(positions: number[], uvs: number[], indices: number[], fr
 /** Fills `geometry` with everything in the instructions; `pixel` is the width of a pixel line. */
 export function buildGeometry(
     instructions: readonly GraphicsInstruction[],
-    geometry: Geometry,
+    geometry: StageGeometry,
     pixel: number,
 ): GeometryBatch[] {
     const positions: number[] = [];
