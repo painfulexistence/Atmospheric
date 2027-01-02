@@ -10,6 +10,7 @@
 #include "render_target.hpp"
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -92,13 +93,17 @@ private:
     WGPURenderPipeline _pipeline = nullptr;
     WGPUBindGroupLayout _uniformBGL = nullptr;
     WGPUBindGroup _uniformBG = nullptr;
-    WGPUBuffer _frameUniformBuf = nullptr;// light-space viewProj
+    WGPUBuffer _frameUniformBuf = nullptr;// light-space viewProj, a slot for each map
     WGPUBuffer _drawUniformBuf = nullptr;// per-draw vatParams, dynamic offset
     uint32_t _drawSlotCapacity = 0;
     // Directional shadow map. The view is published to Renderer each frame
     // for ForwardOpaquePass to sample; this pass owns both handles.
     WGPUTexture _shadowTex = nullptr;
     WGPUTextureView _shadowView = nullptr;
+    // The same for the point light that throws shadows: a cube, drawn a face at a time.
+    WGPUTexture _lampTex = nullptr;
+    WGPUTextureView _lampView = nullptr;
+    std::array<WGPUTextureView, 6> _lampFaces = {};
     // VAT casters: displacing depth pipeline (SHADOW_VAT_WGSL). Its draw slot is
     // wider (model + vatParams), so it needs its own bind group over the shared
     // draw buffer; group 1 binds the clip's position texture.
@@ -189,7 +194,17 @@ private:
         WGPUBindGroup bg = nullptr;
         WGPUTexture tex = nullptr;
     };
-    std::unordered_map<uint32_t, CachedTexBG> _texBGCache;
+    std::unordered_map<uint32_t, CachedTexBG> _texBGCache;// of TERRAIN
+    // Group 1 of PRIM: the base, normal, ao, roughness and metallic maps.
+    using Maps = std::array<WGPUTexture, 5>;
+    struct CachedMaterialBG {
+        WGPUBindGroup bg = nullptr;
+        Maps maps{};
+    };
+    WGPUBindGroupLayout _materialBGL = nullptr;
+    WGPUTexture _flatTex = nullptr;// the normal map of what has none
+    std::map<std::array<uint32_t, 5>, CachedMaterialBG> _materialBGs;
+    WGPUBindGroup _getMaterialBG(const Material* material);
 
     // Shadow-map bind group (group 2): rebuilt only when the view published
     // by ShadowPass on the Renderer changes.
@@ -1144,6 +1159,7 @@ public:
     // VP already includes the GL→WebGPU [-1,1]→[0,1] depth-range fixup, so
     // consumers use it as-is for textureSampleCompare.
     WGPUTextureView wgpuShadowMapView = nullptr;
+    WGPUTextureView wgpuLampShadowMapView = nullptr;
     glm::mat4 wgpuShadowLightVP = glm::mat4(1.0f);
 #endif
 };

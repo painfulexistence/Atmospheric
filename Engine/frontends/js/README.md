@@ -135,8 +135,6 @@ These warn in the console once, throw an error that says so, or are not exported
 - **Styles for tags** in a text.
 - **Storage that a shader writes to**, and compute shaders.
 
-In `app.world`, **point lights** shine with WebGL only. WebGPU has the directional light and its shadows.
-
 One page can run one application per loaded module; `destroy` it before you start the next.
 
 ## Tests

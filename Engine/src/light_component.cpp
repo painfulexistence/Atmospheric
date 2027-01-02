@@ -31,9 +31,9 @@ static glm::vec3 WorldUp(GLenum face) {
     case GL_TEXTURE_CUBE_MAP_NEGATIVE_X:
         return glm::vec3(0.f, -1.f, 0.f);
     case GL_TEXTURE_CUBE_MAP_POSITIVE_Y:
-        return glm::vec3(0.f, 0.f, -1.f);
-    case GL_TEXTURE_CUBE_MAP_NEGATIVE_Y:
         return glm::vec3(0.f, 0.f, 1.f);
+    case GL_TEXTURE_CUBE_MAP_NEGATIVE_Y:
+        return glm::vec3(0.f, 0.f, -1.f);
     case GL_TEXTURE_CUBE_MAP_POSITIVE_Z:
         return glm::vec3(0.f, -1.f, 0.f);
     case GL_TEXTURE_CUBE_MAP_NEGATIVE_Z:

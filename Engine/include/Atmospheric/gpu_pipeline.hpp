@@ -39,6 +39,7 @@ struct GpuBGLEntry {
         UnfilterableTexture,// texture_2d<f32>, non-filterable (e.g. rgba32float VAT data)
         Sampler,
         DepthTexture,// texture_depth_2d (e.g. shadow map)
+        DepthTextureCube,// texture_depth_cube (e.g. a point light's shadow map)
         ComparisonSampler,// sampler_comparison (for textureSampleCompare)
         UintTexture3D,// texture_3d<u32> (e.g. micro voxel volume, read via textureLoad)
     } kind = Kind::Uniform;
@@ -64,6 +65,9 @@ inline GpuBGLEntry gpuSampler(uint32_t b, WGPUShaderStage v = WGPUShaderStage_Fr
 }
 inline GpuBGLEntry gpuDepthTexture(uint32_t b, WGPUShaderStage v = WGPUShaderStage_Fragment) {
     return { b, v, GpuBGLEntry::Kind::DepthTexture, 0 };
+}
+inline GpuBGLEntry gpuDepthTextureCube(uint32_t b, WGPUShaderStage v = WGPUShaderStage_Fragment) {
+    return { b, v, GpuBGLEntry::Kind::DepthTextureCube, 0 };
 }
 inline GpuBGLEntry gpuCompareSampler(uint32_t b, WGPUShaderStage v = WGPUShaderStage_Fragment) {
     return { b, v, GpuBGLEntry::Kind::ComparisonSampler, 0 };

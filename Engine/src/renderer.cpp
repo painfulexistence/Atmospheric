@@ -506,8 +506,10 @@ void Renderer::CreateRTs(const RenderTargetProps& props) {
             GLuint map;
             glGenTextures(1, &map);
             glBindTexture(GL_TEXTURE_CUBE_MAP, map);
-            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
             glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
@@ -747,6 +749,10 @@ ShadowPass::~ShadowPass() {
     if (_drawUniformBuf) wgpuBufferRelease(_drawUniformBuf);
     if (_shadowView) wgpuTextureViewRelease(_shadowView);
     if (_shadowTex) wgpuTextureRelease(_shadowTex);
+    for (WGPUTextureView face : _lampFaces)
+        if (face) wgpuTextureViewRelease(face);
+    if (_lampView) wgpuTextureViewRelease(_lampView);
+    if (_lampTex) wgpuTextureRelease(_lampTex);
 }
 
 void ShadowPass::_initGPU(WGPUDevice device, WGPUQueue queue) {
@@ -755,7 +761,7 @@ void ShadowPass::_initGPU(WGPUDevice device, WGPUQueue queue) {
 
     {
         WGPUBufferDescriptor d{};
-        d.size = SHADOW_FRAME_UNIFORM_SIZE;
+        d.size = SHADOW_VIEWS * SHADOW_DRAW_SLOT_STRIDE;
         d.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
         _frameUniformBuf = wgpuDeviceCreateBuffer(device, &d);
     }
@@ -769,12 +775,29 @@ void ShadowPass::_initGPU(WGPUDevice device, WGPUQueue queue) {
         d.sampleCount = 1;
         _shadowTex = wgpuDeviceCreateTexture(device, &d);
         _shadowView = wgpuTextureCreateView(_shadowTex, nullptr);
+
+        static_assert(MAX_OMNI_LIGHTS == 1, "one cube for the one light the shaders look up");
+        d.size = { SHADOW_W, SHADOW_H, 6 };
+        _lampTex = wgpuDeviceCreateTexture(device, &d);
+        WGPUTextureViewDescriptor v{};
+        v.format = WGPUTextureFormat_Depth32Float;
+        v.mipLevelCount = 1;
+        v.aspect = WGPUTextureAspect_All;
+        v.dimension = WGPUTextureViewDimension_Cube;
+        v.arrayLayerCount = 6;
+        _lampView = wgpuTextureCreateView(_lampTex, &v);
+        v.dimension = WGPUTextureViewDimension_2D;
+        v.arrayLayerCount = 1;
+        for (uint32_t face = 0; face < 6; ++face) {
+            v.baseArrayLayer = face;
+            _lampFaces[face] = wgpuTextureCreateView(_lampTex, &v);
+        }
     }
 
     // Vertex layout: only position (offset 0) from the 56-byte Standard format.
     auto p = GpuPipelineBuilder(device)
                  .wgsl(SHADOW_WGSL)
-                 .bgl({ gpuUniform(0, wgsl_stage::vert, SHADOW_FRAME_UNIFORM_SIZE) })
+                 .bgl({ gpuDynUniform(0, wgsl_stage::vert, SHADOW_FRAME_UNIFORM_SIZE) })
                  .vertex(56, { { WGPUVertexFormat_Float32x3, 0, 0 } })
                  .instance(sizeof(glm::mat4), INSTANCE_ATTRS)
                  .depth(true, WGPUCompareFunction_Less)
@@ -793,7 +816,7 @@ void ShadowPass::_initGPU(WGPUDevice device, WGPUQueue queue) {
     auto vp = GpuPipelineBuilder(device)
                   .wgsl(SHADOW_VAT_WGSL)
                   .bgl(
-                      { gpuUniform(0, wgsl_stage::vert, SHADOW_FRAME_UNIFORM_SIZE),
+                      { gpuDynUniform(0, wgsl_stage::vert, SHADOW_FRAME_UNIFORM_SIZE),
                         gpuDynUniform(1, wgsl_stage::vert, SHADOW_VAT_DRAW_UNIFORM_SIZE) }
                   )
                   .bgl({ gpuUnfilterableTexture(0, wgsl_stage::vert) })
@@ -880,8 +903,7 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
         }
         renderer.wgpuShadowLightVP = lightVP;
         renderer.wgpuShadowMapView = _shadowView;
-
-        if (!_sun.Update(0, ctx->renderList.GetCasterVersion(RenderList::SUN), lightVP)) return;
+        renderer.wgpuLampShadowMapView = _lampView;
 
         // vatMat is non-null (with a ready clip) for VAT casters, which use the
         // displacing depth pipeline so their shadow matches the animation.
@@ -891,14 +913,50 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
             VATMaterial* vatMat;
         };
         std::vector<DrawItem> draws;
-        for (const auto& batch : ctx->renderList.GetCasters(RenderList::SUN)) {
-            const GPUBuffer* buf = GetGPUBuffer(ctx, batch.look.mesh);
-            if (buf) draws.push_back({ buf, &batch, dynamic_cast<VATMaterial*>(batch.look.material) });
+        const auto addCasters = [&](RenderList::Viewer viewer) {
+            for (const auto& batch : ctx->renderList.GetCasters(viewer)) {
+                const GPUBuffer* buf = GetGPUBuffer(ctx, batch.look.mesh);
+                if (buf) draws.push_back({ buf, &batch, dynamic_cast<VATMaterial*>(batch.look.material) });
+            }
+        };
+        // One map to draw: into `view`, as the light sees it in its slot of the frame uniforms.
+        struct Map {
+            WGPUTextureView view;
+            uint32_t slot;
+            size_t firstDraw;
+            size_t lastDraw;
+        };
+        std::vector<Map> maps;
+        const auto addMap = [&](WGPUTextureView view, uint32_t slot, const glm::mat4& seen, size_t first, size_t last) {
+            wgpuQueueWriteBuffer(
+                _gpuQueue, _frameUniformBuf, slot * SHADOW_DRAW_SLOT_STRIDE, &seen, SHADOW_FRAME_UNIFORM_SIZE
+            );
+            maps.push_back({ view, slot, first, last });
+        };
+
+        if (_sun.Update(0, ctx->renderList.GetCasterVersion(RenderList::SUN), lightVP)) {
+            addCasters(RenderList::SUN);
+            addMap(_shadowView, 0, lightVP, 0, draws.size());
         }
+        for (const LightView& lamp : ctx->GetShownPointLights()) {
+            if (!lamp.castShadow) continue;
+            const glm::mat4 firstFace = lamp.GetProjectionViewMatrix(0, GL_TEXTURE_CUBE_MAP_POSITIVE_X);
+            if (_lamps[0].Update(0, ctx->renderList.GetCasterVersion(RenderList::LAMP), firstFace)) {
+                const size_t first = draws.size();
+                addCasters(RenderList::LAMP);
+                // The faces are laid out for GL, whose first row is the bottom one.
+                const glm::mat4 flip = glm::scale(glm::mat4(1.0f), glm::vec3(1.0f, -1.0f, 1.0f));
+                for (uint32_t f = 0; f < 6; ++f) {
+                    const glm::mat4 seen = lamp.GetProjectionViewMatrix(0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f);
+                    addMap(_lampFaces[f], 1 + f, GpuProjectionZ01() * flip * seen, first, draws.size());
+                }
+            }
+            break;// the others throw none, as there is one map
+        }
+        if (maps.empty()) return;
 
         if (!draws.empty()) {
             _ensureDrawCapacity(static_cast<uint32_t>(draws.size()));
-            wgpuQueueWriteBuffer(_gpuQueue, _frameUniformBuf, 0, &lightVP, sizeof(lightVP));
             std::vector<uint8_t> drawData(draws.size() * SHADOW_DRAW_SLOT_STRIDE, 0);
             for (size_t i = 0; i < draws.size(); ++i) {
                 VATMaterial* vm = draws[i].vatMat;
@@ -915,26 +973,26 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
             wgpuQueueWriteBuffer(_gpuQueue, _drawUniformBuf, 0, drawData.data(), drawData.size());
         }
 
-        // Depth-only render pass; runs even with zero casters so the
+        // Depth-only render passes; they run even with zero casters so the
         // map is cleared to 1.0 = "no occluders" and ForwardOpaquePass can
         // sample it unconditionally.
         auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
-        WGPURenderPassDepthStencilAttachment depthAttach{};
-        depthAttach.view = _shadowView;
-        depthAttach.depthLoadOp = WGPULoadOp_Clear;
-        depthAttach.depthStoreOp = WGPUStoreOp_Store;
-        depthAttach.depthClearValue = 1.0f;
-        WGPURenderPassDescriptor passDesc{};
-        passDesc.colorAttachmentCount = 0;
-        passDesc.depthStencilAttachment = &depthAttach;
-        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(gpuEnc->encoder, &passDesc);
+        for (const Map& map : maps) {
+            WGPURenderPassDepthStencilAttachment depthAttach{};
+            depthAttach.view = map.view;
+            depthAttach.depthLoadOp = WGPULoadOp_Clear;
+            depthAttach.depthStoreOp = WGPUStoreOp_Store;
+            depthAttach.depthClearValue = 1.0f;
+            WGPURenderPassDescriptor passDesc{};
+            passDesc.colorAttachmentCount = 0;
+            passDesc.depthStencilAttachment = &depthAttach;
+            WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(gpuEnc->encoder, &passDesc);
 
-        if (!draws.empty()) {
             GPUCommandEncoder shadowEnc;
             shadowEnc.encoder = gpuEnc->encoder;
             shadowEnc.pass = pass;
             WGPURenderPipeline boundPipeline = nullptr;
-            for (size_t i = 0; i < draws.size(); ++i) {
+            for (size_t i = map.firstDraw; i < map.lastDraw; ++i) {
                 VATMaterial* vm = draws[i].vatMat;
                 VATClip* clip = vm ? vm->clip : nullptr;
                 bool ready = clip && clip->GetVertCount() > 0 && clip->GetFrameCount() > 0;
@@ -947,18 +1005,19 @@ void ShadowPass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEnco
                     wgpuRenderPassEncoderSetPipeline(pass, want);
                 }
 
-                uint32_t dynamicOffset = static_cast<uint32_t>(i * SHADOW_DRAW_SLOT_STRIDE);
+                const uint32_t offsets[] = { map.slot * SHADOW_DRAW_SLOT_STRIDE,
+                                             static_cast<uint32_t>(i * SHADOW_DRAW_SLOT_STRIDE) };
                 if (ready) {
-                    wgpuRenderPassEncoderSetBindGroup(pass, 0, _vatUniformBG, 1, &dynamicOffset);
+                    wgpuRenderPassEncoderSetBindGroup(pass, 0, _vatUniformBG, 2, offsets);
                     wgpuRenderPassEncoderSetBindGroup(pass, 1, vatBG, 0, nullptr);
                 } else {
-                    wgpuRenderPassEncoderSetBindGroup(pass, 0, _uniformBG, 0, nullptr);
+                    wgpuRenderPassEncoderSetBindGroup(pass, 0, _uniformBG, 1, offsets);
                 }
                 DrawInstances(*draws[i].buf, &shadowEnc, *draws[i].batch);
             }
+            wgpuRenderPassEncoderEnd(pass);
+            wgpuRenderPassEncoderRelease(pass);
         }
-        wgpuRenderPassEncoderEnd(pass);
-        wgpuRenderPassEncoderRelease(pass);
         return;
     }
 #endif
@@ -1064,7 +1123,11 @@ ForwardOpaquePass::~ForwardOpaquePass() {
     if (_reflPipeline) wgpuRenderPipelineRelease(_reflPipeline);
     if (_frameUniformBuf) wgpuBufferRelease(_frameUniformBuf);
     if (_drawUniformBuf) wgpuBufferRelease(_drawUniformBuf);
+    for (auto& [ids, entry] : _materialBGs)
+        wgpuBindGroupRelease(entry.bg);
+    if (_materialBGL) wgpuBindGroupLayoutRelease(_materialBGL);
     if (_whiteTex) wgpuTextureRelease(_whiteTex);
+    if (_flatTex) wgpuTextureRelease(_flatTex);
     if (_sampler) wgpuSamplerRelease(_sampler);
     if (_shadowBG) wgpuBindGroupRelease(_shadowBG);
     if (_shadowBGL) wgpuBindGroupLayoutRelease(_shadowBGL);
@@ -1083,9 +1146,9 @@ void ForwardOpaquePass::_initGPU(
         d.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
         _frameUniformBuf = wgpuDeviceCreateBuffer(device, &d);
     }
-    // Pass-owned 1x1 white fallback texture — AssetManager::GetDefaultTextures()
-    // is GL-only, so meshes with no base map sample this instead.
-    {
+    // For what has no map when the app has loaded no default textures: white, and the
+    // normal map of a flat surface.
+    const auto createDot = [&](std::array<uint8_t, 4> color) {
         WGPUTextureDescriptor d{};
         d.size = { 1, 1, 1 };
         d.format = WGPUTextureFormat_RGBA8Unorm;
@@ -1093,17 +1156,19 @@ void ForwardOpaquePass::_initGPU(
         d.dimension = WGPUTextureDimension_2D;
         d.mipLevelCount = 1;
         d.sampleCount = 1;
-        _whiteTex = wgpuDeviceCreateTexture(device, &d);
-        const uint8_t white[4] = { 255, 255, 255, 255 };
+        WGPUTexture texture = wgpuDeviceCreateTexture(device, &d);
         WGPUTexelCopyTextureInfo dst{};
-        dst.texture = _whiteTex;
+        dst.texture = texture;
         dst.aspect = WGPUTextureAspect_All;
         WGPUTexelCopyBufferLayout layout{};
         layout.bytesPerRow = 4;
         layout.rowsPerImage = 1;
         WGPUExtent3D extent{ 1, 1, 1 };
-        wgpuQueueWriteTexture(queue, &dst, white, 4, &layout, &extent);
-    }
+        wgpuQueueWriteTexture(queue, &dst, color.data(), 4, &layout, &extent);
+        return texture;
+    };
+    _whiteTex = createDot({ 255, 255, 255, 255 });
+    _flatTex = createDot({ 128, 128, 255, 255 });
     {
         WGPUSamplerDescriptor d = gpuSamplerDesc();
         d.minFilter = WGPUFilterMode_Linear;
@@ -1121,28 +1186,21 @@ void ForwardOpaquePass::_initGPU(
     }
 
     // Standard Vertex (vertex.hpp): pos(vec3)@0, uv(vec2)@12, normal(vec3)@20,
-    // tangent(vec3)@32, bitangent(vec3)@44 — stride 56. Tangent/bitangent are
-    // unused by this simplified (no normal-mapping) shader but stay in the
-    // buffer layout since the underlying Buffer is shared with the GL path.
+    // tangent(vec3)@32, bitangent(vec3)@44 — stride 56.
+    const std::vector<GpuVertexAttr> STANDARD = { { WGPUVertexFormat_Float32x3, 0, 0 },
+                                                  { WGPUVertexFormat_Float32x2, 12, 1 },
+                                                  { WGPUVertexFormat_Float32x3, 20, 2 },
+                                                  { WGPUVertexFormat_Float32x3, 32, 3 },
+                                                  { WGPUVertexFormat_Float32x3, 44, 4 } };
     auto p = GpuPipelineBuilder(device)
                  .wgsl(FORWARD_OPAQUE_WGSL)
                  .bgl(
                      { gpuUniform(0, wgsl_stage::both, FWD_FRAME_UNIFORM_SIZE),
                        gpuDynUniform(1, wgsl_stage::both, FWD_DRAW_UNIFORM_SIZE) }
                  )
-                 // Group 1 must be vertex-visible too: the terrain pipeline borrows
-                 // this BGL and its vertex shader samples the heightmap for
-                 // displacement. Fragment-only visibility fails terrain pipeline
-                 // creation, and one invalid pipeline poisons the whole frame's
-                 // command buffer — nothing presents, black screen.
-                 .bgl({ gpuTexture(0, wgsl_stage::both), gpuSampler(1, wgsl_stage::both) })
-                 .bgl({ gpuDepthTexture(0), gpuCompareSampler(1) })
-                 .vertex(
-                     56,
-                     { { WGPUVertexFormat_Float32x3, 0, 0 },
-                       { WGPUVertexFormat_Float32x2, 12, 1 },
-                       { WGPUVertexFormat_Float32x3, 20, 2 } }
-                 )
+                 .bgl({ gpuSampler(0), gpuTexture(1), gpuTexture(2), gpuTexture(3), gpuTexture(4), gpuTexture(5) })
+                 .bgl({ gpuDepthTexture(0), gpuCompareSampler(1), gpuDepthTextureCube(2) })
+                 .vertex(56, STANDARD)
                  .instance(sizeof(glm::mat4), INSTANCE_ATTRS)
                  .colorFormat(colorFormat)
                  .depth(true, WGPUCompareFunction_Less)
@@ -1151,19 +1209,19 @@ void ForwardOpaquePass::_initGPU(
                  .build();
     _pipeline = p.pipeline;
     _uniformBGL = p.bgl(0);
-    _texBGL = p.bgl(1);
+    _materialBGL = p.bgl(1);
     _shadowBGL = p.bgl(2);
 
     // Terrain: the non-tessellated GLES/WebGL2 fallback (terrain_simple.vert +
-    // terrain.frag) ported to WGSL. Borrows the main pipeline's group 0/1
-    // layouts so the same _uniformBG (dynamic slot) and texture-BG cache
-    // serve both; group 1 binds the heightmap instead of a base map. Culling
+    // terrain.frag) ported to WGSL. Borrows the main pipeline's group 0 layout
+    // so the same _uniformBG (dynamic slot) serves both; group 1 binds the
+    // heightmap, which the vertex shader samples for displacement. Culling
     // is off: a displaced heightfield seen from below is a hole either way,
     // and this keeps the terrain visible regardless of patch winding.
     auto tp = GpuPipelineBuilder(device)
                   .wgsl(TERRAIN_WGSL)
                   .bgl(_uniformBGL)
-                  .bgl(_texBGL)
+                  .bgl({ gpuTexture(0, wgsl_stage::both), gpuSampler(1, wgsl_stage::both) })
                   .vertex(56, { { WGPUVertexFormat_Float32x3, 0, 0 }, { WGPUVertexFormat_Float32x2, 12, 1 } })
                   .colorFormat(colorFormat)
                   .depth(true, WGPUCompareFunction_Less)
@@ -1171,25 +1229,21 @@ void ForwardOpaquePass::_initGPU(
                   .multisample(sampleCount)
                   .build();
     _terrainPipeline = tp.pipeline;
+    _texBGL = tp.bgl(1);
 
     // VAT: forward shading with vertex displacement from the animation textures.
-    // Reuses group 0 (frame + dynamic draw slot), group 1 (base map), group 2
-    // (shadow map); group 3 adds the two rgba32float VAT textures, sampled with
+    // Reuses group 0 (frame + dynamic draw slot), group 1 (the material's maps), group 2
+    // (shadow maps); group 3 adds the two rgba32float VAT textures, sampled with
     // textureLoad (unfilterable, vertex-visible). Culling off — a soft-body clip
     // can invert winding as it deforms, and dropping back-faces would punch
     // holes; the depth test still resolves overlap correctly.
     auto vp = GpuPipelineBuilder(device)
                   .wgsl(VAT_WGSL)
                   .bgl(_uniformBGL)
-                  .bgl(_texBGL)
+                  .bgl(_materialBGL)
                   .bgl(_shadowBGL)
                   .bgl({ gpuUnfilterableTexture(0, wgsl_stage::vert), gpuUnfilterableTexture(1, wgsl_stage::vert) })
-                  .vertex(
-                      56,
-                      { { WGPUVertexFormat_Float32x3, 0, 0 },
-                        { WGPUVertexFormat_Float32x2, 12, 1 },
-                        { WGPUVertexFormat_Float32x3, 20, 2 } }
-                  )
+                  .vertex(56, STANDARD)
                   .instance(sizeof(glm::mat4), INSTANCE_ATTRS)
                   .colorFormat(colorFormat)
                   .depth(true, WGPUCompareFunction_Less)
@@ -1200,19 +1254,15 @@ void ForwardOpaquePass::_initGPU(
     _vatBGL = vp.bgl(3);
 
     // Reflection variant of the PRIM pipeline: identical except cull=None, so
-    // mirrored (winding-reversed) geometry keeps all its surfaces. Borrows the
+    // mirrored (winding-reversed) geometry keeps all its surfaces, and
+    // materials that are seen from both sides. Borrows the
     // main pipeline's bind-group layouts.
     auto rp = GpuPipelineBuilder(device)
                   .wgsl(FORWARD_OPAQUE_WGSL)
                   .bgl(_uniformBGL)
-                  .bgl(_texBGL)
+                  .bgl(_materialBGL)
                   .bgl(_shadowBGL)
-                  .vertex(
-                      56,
-                      { { WGPUVertexFormat_Float32x3, 0, 0 },
-                        { WGPUVertexFormat_Float32x2, 12, 1 },
-                        { WGPUVertexFormat_Float32x3, 20, 2 } }
-                  )
+                  .vertex(56, STANDARD)
                   .instance(sizeof(glm::mat4), INSTANCE_ATTRS)
                   .colorFormat(colorFormat)
                   .depth(true, WGPUCompareFunction_Less)
@@ -1282,6 +1332,45 @@ WGPUBindGroup ForwardOpaquePass::_getOrCreateTexBG(uint32_t texID) {
     _texBGCache[texID] = { bg, rawTex };
     return bg;
 }
+
+WGPUBindGroup ForwardOpaquePass::_getMaterialBG(const Material* material) {
+    const auto* pbr = dynamic_cast<const PBRMaterial*>(material);
+    const std::array<TextureHandle, 5> handles = {
+        material ? material->baseMap : TextureHandle{},
+        material ? material->normalMap : TextureHandle{},
+        pbr ? pbr->aoMap : TextureHandle{},
+        pbr ? pbr->roughnessMap : TextureHandle{},
+        pbr ? pbr->metallicMap : TextureHandle{},
+    };
+    const auto& defaults = AssetManager::Get().GetDefaultTextures();
+    std::array<uint32_t, 5> ids{};
+    Maps maps{};
+    for (size_t i = 0; i < ids.size(); ++i) {
+        ids[i] = static_cast<uint32_t>(handles[i]);
+        if ((!handles[i].IsValid() || ids[i] == 0) && i < defaults.size()) ids[i] = static_cast<uint32_t>(defaults[i]);
+        // Looked up every time: an update can put another texture behind the same ID.
+        maps[i] = ids[i] ? GfxFactory::GetWGPUTexture(ids[i]) : nullptr;
+        if (!maps[i]) maps[i] = i == 1 ? _flatTex : _whiteTex;
+    }
+
+    auto it = _materialBGs.find(ids);
+    if (it != _materialBGs.end() && it->second.maps == maps) return it->second.bg;
+    if (it != _materialBGs.end()) {
+        wgpuBindGroupRelease(it->second.bg);
+    } else if (_materialBGs.size() >= 512) {
+        // Most are of textures that are gone. The ones still in use are made anew.
+        for (auto& [old, entry] : _materialBGs)
+            wgpuBindGroupRelease(entry.bg);
+        _materialBGs.clear();
+    }
+    auto builder = GpuBindGroupBuilder(_gpuDevice, _materialBGL);
+    builder.sampler(0, _sampler);
+    for (uint32_t i = 0; i < maps.size(); ++i)
+        builder.texture(1 + i, maps[i]);
+    WGPUBindGroup bg = builder.build();
+    _materialBGs[ids] = { bg, maps };
+    return bg;
+}
 #endif// AE_USE_WEBGPU && __EMSCRIPTEN__
 
 void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, CommandEncoder* enc) {
@@ -1345,6 +1434,11 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             glm::vec4 lightColor;
             glm::vec4 ambient;
             glm::vec4 clipPlane;
+            glm::vec4 pointCount;
+            struct {
+                glm::vec4 position;
+                glm::vec4 color;
+            } points[FWD_POINT_LIGHTS];
         } frameUniforms{
             viewProj,
             renderer.wgpuShadowLightVP,// published by ShadowPass earlier this frame
@@ -1353,7 +1447,20 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             glm::vec4(lightColor, 0.0f),
             glm::vec4(ambient, 0.0f),
             rv.clipPlane,
+            glm::vec4(0.0f),
+            {},
         };
+        static_assert(sizeof(frameUniforms) == FWD_FRAME_UNIFORM_SIZE);
+        const auto& lamps = ctx->GetShownPointLights();
+        const size_t lampCount = std::min(lamps.size(), FWD_POINT_LIGHTS);
+        bool hasCaster = false;
+        for (size_t i = 0; i < lampCount; ++i) {
+            const bool isCaster = lamps[i].castShadow && !hasCaster;// ShadowPass has one map, for the first
+            hasCaster |= isCaster;
+            frameUniforms.points[i] = { glm::vec4(lamps[i].GetPosition(), isCaster ? 1.0f : 0.0f),
+                                        glm::vec4(lamps[i].diffuse * lamps[i].intensity, 0.0f) };
+        }
+        frameUniforms.pointCount.x = static_cast<float>(lampCount);
         wgpuQueueWriteBuffer(_gpuQueue, _frameUniformBuf, 0, &frameUniforms, sizeof(frameUniforms));
 
         // Shadow map bind group — rebuilt only when ShadowPass publishes a
@@ -1364,6 +1471,7 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             _shadowBG = GpuBindGroupBuilder(_gpuDevice, _shadowBGL)
                             .textureView(0, renderer.wgpuShadowMapView)
                             .sampler(1, _shadowSampler)
+                            .textureView(2, renderer.wgpuLampShadowMapView)
                             .build();
             _shadowBGSource = renderer.wgpuShadowMapView;
         }
@@ -1391,21 +1499,12 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
             }
 
             glm::vec3 diffuse = mat ? mat->diffuse : glm::vec3(0.55f);
-            // The WGSL deferred fs shades PBR (Cook-Torrance from roughness/metallic);
-            // these specular/ambient/shininess slots are packed but unread, so the
-            // legacy defaults are fine now that the Phong terms live on BlinnPhongMaterial.
-            auto* bpMat = dynamic_cast<BlinnPhongMaterial*>(mat);
-            glm::vec3 specular = bpMat ? bpMat->specular : glm::vec3(0.7f);
-            glm::vec3 matAmbient = bpMat ? bpMat->ambient : glm::vec3(0.0f);
-
-            glm::vec4 d4(diffuse, 0.0f), s4(specular, 0.0f), a4(matAmbient, 0.0f);
+            auto* pbr = dynamic_cast<PBRMaterial*>(mat);
+            glm::vec4 d4(diffuse, 0.0f);
+            glm::vec4 s4(pbr ? pbr->roughnessFactor : 1.0f, pbr ? pbr->metallicFactor : 0.0f, 0.0f, 0.0f);
             std::memcpy(slot, &d4, sizeof(glm::vec4));
             std::memcpy(slot + 16, &s4, sizeof(glm::vec4));
-            std::memcpy(slot + 32, &a4, sizeof(glm::vec4));
 
-            // Offset 48 is shininess for the standard pipeline (ignored by the
-            // fs) and vatParams for VAT_WGSL. Writing vatParams for VAT materials
-            // makes the VAT pipeline animate; the standard pipeline ignores it.
             if (auto* vatMat = dynamic_cast<VATMaterial*>(mat)) {
                 VATClip* clip = vatMat->clip;
                 bool ready = clip && clip->GetVertCount() > 0 && clip->GetFrameCount() > 0;
@@ -1415,27 +1514,18 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
                     vatMat->normalizedTime,
                     ready ? 1.0f : 0.0f
                 );
-                std::memcpy(slot + 48, &vatParams, sizeof(glm::vec4));
-            } else {
-                glm::vec4 sh4(bpMat ? bpMat->shininess : 0.25f, 0.0f, 0.0f, 0.0f);
-                std::memcpy(slot + 48, &sh4, sizeof(glm::vec4));
+                std::memcpy(slot + 32, &vatParams, sizeof(glm::vec4));
             }
         }
         wgpuQueueWriteBuffer(_gpuQueue, _drawUniformBuf, 0, drawData.data(), drawData.size());
 
         auto* gpuEnc = static_cast<GPUCommandEncoder*>(enc);
-        // Materials without a base map fall back to the default diffuse
-        // texture (checkerboard), matching what the GL path binds via
-        // AssetManager::GetDefaultTextures(); plain white is the last resort.
-        const auto& defaults = AssetManager::Get().GetDefaultTextures();
-        uint32_t defaultDiffuse = defaults.empty() ? 0 : static_cast<uint32_t>(defaults[0]);
 
         // Mirrored (reflection) view reverses winding, so non-VAT PRIM draws use
-        // the cull=None variant; terrain and VAT already cull None. VAT is
+        // the cull=None variant, as do materials that are seen from both sides;
+        // terrain and VAT already cull None. VAT is
         // selected per draw (it needs group 3), so the pipeline is chosen inside
         // the loop rather than once up front.
-        WGPURenderPipeline primPipeline = rv.flipCull ? _reflPipeline : _pipeline;
-
         rv.target->Begin(enc);
         WGPURenderPipeline boundPipeline = nullptr;
         for (size_t i = 0; i < draws.size(); ++i) {
@@ -1452,22 +1542,22 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
 
             WGPURenderPipeline want = draws[i].type == MeshType::TERRAIN ? _terrainPipeline
                                       : vatReady                         ? _vatPipeline
-                                                                         : primPipeline;
+                                      : rv.flipCull || (mat && mat->renderState.cull == CullMode::None) ? _reflPipeline
+                                                                                                        : _pipeline;
             if (want != boundPipeline) {
                 boundPipeline = want;
                 wgpuRenderPassEncoderSetPipeline(gpuEnc->pass, want);
             }
 
-            uint32_t texID;
+            WGPUBindGroup texBG;
             if (draws[i].type == MeshType::TERRAIN) {
                 // Group 1 carries the heightmap; an invalid handle falls back
                 // to the white sentinel (flat terrain at full height).
                 auto* tm = dynamic_cast<TerrainMaterial*>(mat);
-                texID = (tm && tm->heightMap.IsValid()) ? tm->heightMap.id : 0;
+                texBG = _getOrCreateTexBG((tm && tm->heightMap.IsValid()) ? tm->heightMap.id : 0);
             } else {
-                texID = (mat && mat->baseMap.IsValid()) ? mat->baseMap.id : defaultDiffuse;
+                texBG = _getMaterialBG(mat);
             }
-            WGPUBindGroup texBG = _getOrCreateTexBG(texID);
 
             uint32_t dynamicOffset = static_cast<uint32_t>(i * FWD_DRAW_SLOT_STRIDE);
             wgpuRenderPassEncoderSetBindGroup(gpuEnc->pass, 0, _uniformBG, 1, &dynamicOffset);
@@ -1540,8 +1630,11 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
         // upload loop and the count so extra registered lights are dropped
         // instead of spamming missing-uniform lookups.
         const int auxCount = std::min(static_cast<int>(ctx->GetShownPointLights().size()), 6);
+        bool hasCaster = false;
         for (int i = 0; i < auxCount; ++i) {
             const LightView* l = &ctx->GetShownPointLights()[i];
+            const bool isCaster = l->castShadow && !hasCaster;// ShadowPass has one map, for the first
+            hasCaster |= isCaster;
             shader->SetUniform(
                 std::string("aux_lights[") + std::to_string(i) + std::string("].position"), l->GetPosition()
             );
@@ -1555,7 +1648,7 @@ void ForwardOpaquePass::Execute(GraphicsSubsystem* ctx, Renderer& renderer, Comm
                 std::string("aux_lights[") + std::to_string(i) + std::string("].intensity"), l->intensity
             );
             shader->SetUniform(
-                std::string("aux_lights[") + std::to_string(i) + std::string("].cast_shadow"), l->castShadow ? 1 : 0
+                std::string("aux_lights[") + std::to_string(i) + std::string("].cast_shadow"), isCaster ? 1 : 0
             );
             for (int f = 0; f < 6; ++f) {
                 GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + f;

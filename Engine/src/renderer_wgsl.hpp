@@ -2,10 +2,13 @@
 // Internal WGSL shader sources for renderer.cpp passes.
 // Only #include this file from renderer.cpp.
 #if defined(AE_USE_WEBGPU) && defined(__EMSCRIPTEN__)
+#include "config.hpp"
+#include <string>
 
 // ── ShadowPass ───────────────────────────────────────────────────────────────
 constexpr uint32_t SHADOW_DRAW_SLOT_STRIDE = 256;
 constexpr uint64_t SHADOW_FRAME_UNIFORM_SIZE = 64;// lightVP(64)
+constexpr uint32_t SHADOW_VIEWS = 1 + 6 * MAX_OMNI_LIGHTS;// the sun's and the faces of each lamp's cube
 
 // Where an instance is: one mat4 in the second vertex buffer.
 #define INSTANCE_WGSL                                                           \
@@ -17,7 +20,8 @@ constexpr uint64_t SHADOW_FRAME_UNIFORM_SIZE = 64;// lightVP(64)
     "    return mat4x4<f32>(instance.x, instance.y, instance.z, instance.w);\n" \
     "}\n"
 
-// Depth-only shadow-map write for the main directional light. Vertex layout
+// Depth-only shadow-map write for the directional light and, a face at a time, for the
+// point light that throws shadows. Vertex layout
 // matches the Standard 56-byte mesh format used by ForwardOpaquePass; only
 // position is consumed. lightVP arrives pre-multiplied with the [-1,1]→[0,1]
 // depth fixup (WebGPU clips NDC z outside [0,1], unlike GL).
@@ -68,17 +72,19 @@ fn vs(@builtin(vertex_index) vid: u32, @location(0) aPos: vec3<f32>,
 
 // ── ForwardOpaquePass ────────────────────────────────────────────────────────
 constexpr uint32_t FWD_DRAW_SLOT_STRIDE = 256;
+constexpr size_t FWD_POINT_LIGHTS = 6;// as MAX_NUM_AUX_LIGHTS in pbr.frag
 constexpr uint64_t FWD_FRAME_UNIFORM_SIZE =
-    208;// viewProj(64) + lightVP(64) + cameraPos(16) + lightDir(16) + lightColor(16) + ambient(16) + clipPlane(16)
+    224 + 32 * FWD_POINT_LIGHTS;// viewProj(64) + lightVP(64) + cameraPos, lightDir, lightColor, ambient, clipPlane and
+                                // pointCount(16 each) + the point lights(32 each)
 constexpr uint64_t FWD_DRAW_UNIFORM_SIZE =
-    80;// PRIM: diffuse(16) + specular(16) + materialAmbient(16) + shininess+pad(16); TERRAIN: model(64) + params(16)
+    80;// PRIM: diffuse(16) + surface(16) + vatParams(16); TERRAIN: model(64) + params(16)
 
-// Simplified port of default_assets/shaders/color.vert + color.frag: a single
-// directional light and a base-color texture only (no normal/AO/roughness/
-// metallic maps) — see ForwardOpaquePass header comment. Mirrors VOXEL_WGSL's
-// frame/draw uniform split (voxel_chunk_pass.cpp). Shadowing samples the
-// directional shadow map written by ShadowPass (group 2) with 3x3 PCF.
-static const char* FORWARD_OPAQUE_WGSL = INSTANCE_WGSL R"(
+// What FORWARD_OPAQUE_WGSL and VAT_WGSL have in common; they differ in where a vertex is.
+static const std::string FORWARD_WGSL = INSTANCE_WGSL R"(
+struct PointLight {
+    position: vec4<f32>, // w = 1 when it throws shadows
+    color:    vec4<f32>,
+};
 struct FrameUniforms {
     viewProj:   mat4x4<f32>,
     lightVP:    mat4x4<f32>,
@@ -89,40 +95,34 @@ struct FrameUniforms {
     // World-space clip plane (n, d) used by PlanarReflectionPass to cut away
     // geometry below the mirror plane; all-zero disables (dot == 0 is kept).
     clipPlane:  vec4<f32>,
+    pointCount: vec4<f32>,
+    points:     array<PointLight, 6>,
 };
 struct DrawUniforms {
-    diffuse:         vec4<f32>,
-    specular:        vec4<f32>,
-    materialAmbient: vec4<f32>,
-    shininess:       vec4<f32>,
+    diffuse:   vec4<f32>,
+    surface:   vec4<f32>, // x=roughness y=metallic, which scale their maps
+    vatParams: vec4<f32>, // x=vertCount y=frameCount z=time w=enabled
 };
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<uniform> draw: DrawUniforms;
-@group(1) @binding(0) var base_map: texture_2d<f32>;
-@group(1) @binding(1) var samp: sampler;
+@group(1) @binding(0) var samp: sampler;
+@group(1) @binding(1) var base_map: texture_2d<f32>;
+@group(1) @binding(2) var normal_map: texture_2d<f32>;
+@group(1) @binding(3) var ao_map: texture_2d<f32>;
+@group(1) @binding(4) var roughness_map: texture_2d<f32>;
+@group(1) @binding(5) var metallic_map: texture_2d<f32>;
 @group(2) @binding(0) var shadow_map:  texture_depth_2d;
 @group(2) @binding(1) var shadow_samp: sampler_comparison;
+@group(2) @binding(2) var lamp_shadow_map: texture_depth_cube;
 
 struct VSOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) worldPos: vec3<f32>,
-    @location(1) normal:   vec3<f32>,
-    @location(2) uv:       vec2<f32>,
+    @location(0) worldPos:  vec3<f32>,
+    @location(1) normal:    vec3<f32>,
+    @location(2) uv:        vec2<f32>,
+    @location(3) tangent:   vec3<f32>,
+    @location(4) bitangent: vec3<f32>,
 };
-
-@vertex
-fn vs(@location(0) aPos: vec3<f32>, @location(1) aUV: vec2<f32>, @location(2) aNormal: vec3<f32>,
-      instance: Instance) -> VSOut {
-    var out: VSOut;
-    let model = placeOf(instance);
-    let world = model * vec4<f32>(aPos, 1.0);
-    out.worldPos = world.xyz;
-    let normalMat = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
-    out.normal = normalMat * aNormal;
-    out.uv = aUV;
-    out.position = frame.viewProj * world;
-    return out;
-}
 
 // 1.0 = fully lit, 0.0 = fully shadowed. Positions outside the shadow
 // frustum are treated as lit, matching the GL path's border behaviour.
@@ -152,17 +152,32 @@ fn shadowFactor(worldPos: vec3<f32>, nDotL: f32) -> f32 {
     return lit / 9.0;
 }
 
-// Mirror of pbr.frag's Cook-Torrance directional lighting. The ao/roughness/
-// metallic maps aren't bound under WebGPU (base map only); the constants
-// below stand in for the engine's default map values. Composition matches
-// pbr.frag main() exactly: BRDF·lightDiffuse·(1-shadow)·ndl + 0.2·ao·albedo,
-// then gamma-ENCODED before writing — the tonemap pass (hdr.frag port)
-// expects gamma-encoded input and decodes with pow(2.2) first. Note that
-// light.ambient and material ambient/shininess are ignored, as in pbr.frag.
+// As PointShadow in pbr.frag, but 1.0 = fully lit. The map has the depth of a
+// perspective view along the nearest axis, from 0.1 to 400 metres
+// (LightView::GetProjectionMatrix).
+fn lampShadowFactor(fromLamp: vec3<f32>, nDotL: f32) -> f32 {
+    let reach  = length(fromLamp);
+    let texel  = 2.0 * reach / f32(textureDimensions(lamp_shadow_map).x);
+    let cosine = clamp(nDotL, 0.05, 1.0);
+    let slope  = sqrt(1.0 - cosine * cosine) / cosine;
+    let bias   = min(2.2 * texel * slope + 0.002 * reach + 0.005, 0.5);
+    let ray    = fromLamp / reach;
+    let side   = normalize(cross(ray, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(ray.y) < 0.9)));
+    let up     = cross(ray, side);
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let at = fromLamp + texel * (f32(x) * side + f32(y) * up);
+            let along = abs(at);
+            let z = max(max(along.x, along.y), along.z) - bias;
+            let depth = 400.0 / 399.9 * (1.0 - 0.1 / max(z, 0.1));
+            lit += textureSampleCompareLevel(lamp_shadow_map, shadow_samp, at, depth);
+        }
+    }
+    return lit / 9.0;
+}
+
 const PI: f32 = 3.1415927;
-const SURF_AO: f32        = 1.0;
-const SURF_ROUGHNESS: f32 = 0.6;
-const SURF_METALLIC: f32  = 0.0;
 
 fn trowbridgeReitzGGX(nh: f32, r: f32) -> f32 {
     let a2   = r * r * r * r;
@@ -177,89 +192,114 @@ fn smithsSchlickGGX(nv: f32, nl: f32, r: f32) -> f32 {
     return ggx1 * ggx2;
 }
 
-@fragment
-fn fs(in: VSOut) -> @location(0) vec4<f32> {
-    if (dot(frame.clipPlane.xyz, in.worldPos) + frame.clipPlane.w < 0.0) {
-        discard;
-    }
-    let norm     = normalize(in.normal);
-    let lightDir = normalize(frame.lightDir.xyz);
-    let viewDir  = normalize(frame.cameraPos.xyz - in.worldPos);
-    let halfway  = normalize(lightDir + viewDir);
+struct Surface {
+    albedo:    vec3<f32>,
+    norm:      vec3<f32>,
+    viewDir:   vec3<f32>,
+    roughness: f32,
+    metallic:  f32,
+};
 
-    let nv = clamp(dot(norm, viewDir),  0.0, 1.0);
-    let nl = clamp(dot(norm, lightDir), 0.0, 1.0);
-    let nh = clamp(dot(norm, halfway),  0.0, 1.0);
-    let vh = clamp(dot(viewDir, halfway), 0.0, 1.0);
+// CookTorranceBRDF in pbr.frag, with the cosine of the light.
+fn shine(surf: Surface, lightDir: vec3<f32>) -> vec3<f32> {
+    let halfway = normalize(lightDir + surf.viewDir);
+    let nv = clamp(dot(surf.norm, surf.viewDir), 0.0, 1.0);
+    let nl = clamp(dot(surf.norm, lightDir), 0.0, 1.0);
+    let nh = clamp(dot(surf.norm, halfway),  0.0, 1.0);
+    let vh = clamp(dot(surf.viewDir, halfway), 0.0, 1.0);
 
-    // SurfaceColor: sRGB base map decoded to linear, tinted by material diffuse.
-    let texColor = textureSample(base_map, samp, in.uv);
-    let albedo   = pow(texColor.rgb, vec3<f32>(2.2)) * draw.diffuse.rgb;
-
-    let r  = SURF_ROUGHNESS + 0.01;
+    let r  = surf.roughness + 0.01;
     let d  = trowbridgeReitzGGX(nh, r);
     let g  = smithsSchlickGGX(nv, nl, r);
-    let f0 = mix(vec3<f32>(0.04), albedo, SURF_METALLIC);
+    let f0 = mix(vec3<f32>(0.04), surf.albedo, surf.metallic);
     let f  = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
 
     let specular = d * f * g / max(4.0 * nv * nl, 0.0001);
-    let kd       = (1.0 - SURF_METALLIC) * (vec3<f32>(1.0) - f);
-    let brdf     = kd * albedo / PI + specular;
+    let kd       = (1.0 - surf.metallic) * (vec3<f32>(1.0) - f);
+    return (kd * surf.albedo / PI + specular) * nl;
+}
 
-    let shadow   = shadowFactor(in.worldPos, nl); // 1 = lit
-    let radiance = frame.lightColor.rgb * shadow;
+// Mirror of pbr.frag's main(): gamma-ENCODED before writing — the tonemap pass
+// (hdr.frag port) expects gamma-encoded input and decodes with pow(2.2) first.
+// light.ambient is ignored, as in pbr.frag. There is no environment map here.
+@fragment
+fn fs(in: VSOut) -> @location(0) vec4<f32> {
+    // Before anything that may leave early: these want derivatives.
+    let texColor   = textureSample(base_map, samp, in.uv);
+    let texNorm    = textureSample(normal_map, samp, in.uv).rgb * 2.0 - 1.0;
+    let ao         = textureSample(ao_map, samp, in.uv).r;
+    let roughness  = textureSample(roughness_map, samp, in.uv).r;
+    let metallic   = textureSample(metallic_map, samp, in.uv).r;
+    if (dot(frame.clipPlane.xyz, in.worldPos) + frame.clipPlane.w < 0.0) {
+        discard;
+    }
 
-    var result = brdf * radiance * nl;
-    result    += vec3<f32>(0.2) * SURF_AO * albedo;
+    var surf: Surface;
+    // sRGB base map decoded to linear, tinted by material diffuse.
+    surf.albedo    = pow(texColor.rgb, vec3<f32>(2.2)) * draw.diffuse.rgb;
+    surf.norm      = normalize(mat3x3<f32>(in.tangent, in.bitangent, in.normal) * texNorm);
+    surf.viewDir   = normalize(frame.cameraPos.xyz - in.worldPos);
+    surf.roughness = clamp(roughness * draw.surface.x, 0.0, 1.0);
+    surf.metallic  = clamp(metallic * draw.surface.y, 0.0, 1.0);
+
+    let sunDir = normalize(frame.lightDir.xyz);
+    var result = shine(surf, sunDir) * frame.lightColor.rgb
+                 * shadowFactor(in.worldPos, dot(surf.norm, sunDir));
+
+    for (var i = 0; i < i32(frame.pointCount.x); i++) {
+        let light    = frame.points[i];
+        let toLight  = light.position.xyz - in.worldPos;
+        let distance = length(toLight);
+        let dir      = toLight / distance;
+        var radiance = light.color.rgb / (distance * distance);
+        if (light.position.w > 0.5) {
+            radiance *= lampShadowFactor(-toLight, dot(surf.norm, dir));
+        }
+        result += shine(surf, dir) * radiance;
+    }
+
+    result += vec3<f32>(0.2) * ao * surf.albedo;
 
     return vec4<f32>(pow(result, vec3<f32>(1.0 / 2.2)), texColor.a);
 }
 )";
 
-// Vertex Animation Texture forward pass — FORWARD_OPAQUE_WGSL's fragment stage
-// verbatim, with a vertex stage that displaces each vertex from the VAT
+// Port of default_assets/shaders/tbn.vert + pbr.frag.
+static const std::string FORWARD_OPAQUE_WGSL = FORWARD_WGSL + R"(
+// A mesh without tangents has zeros there.
+fn unit(v: vec3<f32>) -> vec3<f32> {
+    return v / max(length(v), 1e-6);
+}
+
+@vertex
+fn vs(@location(0) aPos: vec3<f32>, @location(1) aUV: vec2<f32>, @location(2) aNormal: vec3<f32>,
+      @location(3) aTangent: vec3<f32>, @location(4) aBitangent: vec3<f32>, instance: Instance) -> VSOut {
+    var out: VSOut;
+    let model = placeOf(instance);
+    let world = model * vec4<f32>(aPos, 1.0);
+    let turn = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
+    out.worldPos  = world.xyz;
+    out.normal    = normalize(turn * aNormal);
+    out.tangent   = unit(turn * aTangent);
+    out.bitangent = unit(turn * aBitangent);
+    out.uv = aUV;
+    out.position = frame.viewProj * world;
+    return out;
+}
+)";
+
+// Vertex Animation Texture forward pass: displaces each vertex from the VAT
 // position/normal textures (group 3, unfilterable rgba32float sampled with
-// textureLoad — no sampler, no filtering). The animation frame data is packed
-// into the shared DrawUniforms' spare slot (shininess → vatParams), so the VAT
-// pipeline reuses group 0/1/2 (frame+draw uniforms, base map, shadow map) and
-// only adds group 3. Frames are blended in-shader (two textureLoads + mix)
-// since rgba32float can't be linearly filtered.
-static const char* VAT_WGSL = INSTANCE_WGSL R"(
-struct FrameUniforms {
-    viewProj:   mat4x4<f32>,
-    lightVP:    mat4x4<f32>,
-    cameraPos:  vec4<f32>,
-    lightDir:   vec4<f32>,
-    lightColor: vec4<f32>,
-    ambient:    vec4<f32>,
-    clipPlane:  vec4<f32>,// matches FORWARD_OPAQUE_WGSL (208-byte frame uniform)
-};
-struct DrawUniforms {
-    diffuse:         vec4<f32>,
-    specular:        vec4<f32>,
-    materialAmbient: vec4<f32>,
-    vatParams:       vec4<f32>, // x=vertCount y=frameCount z=time w=enabled
-};
-@group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(0) @binding(1) var<uniform> draw: DrawUniforms;
-@group(1) @binding(0) var base_map: texture_2d<f32>;
-@group(1) @binding(1) var samp: sampler;
-@group(2) @binding(0) var shadow_map:  texture_depth_2d;
-@group(2) @binding(1) var shadow_samp: sampler_comparison;
+// textureLoad — no sampler, no filtering). Frames are blended in-shader (two
+// textureLoads + mix) since rgba32float can't be linearly filtered.
+static const std::string VAT_WGSL = FORWARD_WGSL + R"(
 @group(3) @binding(0) var vat_position_map: texture_2d<f32>;
 @group(3) @binding(1) var vat_normal_map:   texture_2d<f32>;
-
-struct VSOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) worldPos: vec3<f32>,
-    @location(1) normal:   vec3<f32>,
-    @location(2) uv:       vec2<f32>,
-};
 
 @vertex
 fn vs(@builtin(vertex_index) vid: u32,
       @location(0) aPos: vec3<f32>, @location(1) aUV: vec2<f32>, @location(2) aNormal: vec3<f32>,
-      instance: Instance) -> VSOut {
+      @location(3) aTangent: vec3<f32>, @location(4) aBitangent: vec3<f32>, instance: Instance) -> VSOut {
     var localPos  = aPos;
     var localNorm = aNormal;
 
@@ -284,91 +324,22 @@ fn vs(@builtin(vertex_index) vid: u32,
     var out: VSOut;
     let model = placeOf(instance);
     let world = model * vec4<f32>(localPos, 1.0);
-    out.worldPos = world.xyz;
-    let normalMat = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
-    out.normal = normalMat * localNorm;
+    let turn = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
+    let N = normalize(turn * localNorm);
+    // The tangent frame turns with the animated normal, as in vat.vert.
+    var T = select(cross(vec3<f32>(1.0, 0.0, 0.0), N), cross(vec3<f32>(0.0, 1.0, 0.0), N), abs(N.y) < 0.99);
+    if (dot(aTangent, aTangent) > 1e-6) {
+        T = normalize(turn * aTangent);
+        T = T - dot(T, N) * N;
+    }
+    T = normalize(T);
+    out.worldPos  = world.xyz;
+    out.normal    = N;
+    out.tangent   = T;
+    out.bitangent = cross(N, T);
     out.uv = aUV;
     out.position = frame.viewProj * world;
     return out;
-}
-
-fn shadowFactor(worldPos: vec3<f32>, nDotL: f32) -> f32 {
-    let lp  = frame.lightVP * vec4<f32>(worldPos, 1.0);
-    let ndc = lp.xyz / lp.w;
-    let uv  = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    if (ndc.z <= 0.0 || ndc.z >= 1.0 ||
-        uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return 1.0;
-    }
-    let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));
-    // As DirectionalShadowBias in pbr.frag.
-    let cosine = clamp(nDotL, 0.05, 1.0);
-    let slope  = sqrt(1.0 - cosine * cosine) / cosine;
-    let bias   = min(2.2 * texel.x * slope + 0.0002, 0.01);
-    var lit = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            lit += textureSampleCompareLevel(shadow_map, shadow_samp,
-                                             uv + vec2<f32>(f32(x), f32(y)) * texel,
-                                             ndc.z - bias);
-        }
-    }
-    return lit / 9.0;
-}
-
-const PI: f32 = 3.1415927;
-const SURF_AO: f32        = 1.0;
-const SURF_ROUGHNESS: f32 = 0.6;
-const SURF_METALLIC: f32  = 0.0;
-
-fn trowbridgeReitzGGX(nh: f32, r: f32) -> f32 {
-    let a2   = r * r * r * r;
-    let nhr  = nh * nh * (a2 - 1.0) + 1.0;
-    return a2 / (PI * nhr * nhr);
-}
-
-fn smithsSchlickGGX(nv: f32, nl: f32, r: f32) -> f32 {
-    let k    = (r + 1.0) * (r + 1.0) / 8.0;
-    let ggx1 = nv / (nv * (1.0 - k) + k);
-    let ggx2 = nl / (nl * (1.0 - k) + k);
-    return ggx1 * ggx2;
-}
-
-@fragment
-fn fs(in: VSOut) -> @location(0) vec4<f32> {
-    if (dot(frame.clipPlane.xyz, in.worldPos) + frame.clipPlane.w < 0.0) {
-        discard;
-    }
-    let norm     = normalize(in.normal);
-    let lightDir = normalize(frame.lightDir.xyz);
-    let viewDir  = normalize(frame.cameraPos.xyz - in.worldPos);
-    let halfway  = normalize(lightDir + viewDir);
-
-    let nv = clamp(dot(norm, viewDir),  0.0, 1.0);
-    let nl = clamp(dot(norm, lightDir), 0.0, 1.0);
-    let nh = clamp(dot(norm, halfway),  0.0, 1.0);
-    let vh = clamp(dot(viewDir, halfway), 0.0, 1.0);
-
-    let texColor = textureSample(base_map, samp, in.uv);
-    let albedo   = pow(texColor.rgb, vec3<f32>(2.2)) * draw.diffuse.rgb;
-
-    let r  = SURF_ROUGHNESS + 0.01;
-    let d  = trowbridgeReitzGGX(nh, r);
-    let g  = smithsSchlickGGX(nv, nl, r);
-    let f0 = mix(vec3<f32>(0.04), albedo, SURF_METALLIC);
-    let f  = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
-
-    let specular = d * f * g / max(4.0 * nv * nl, 0.0001);
-    let kd       = (1.0 - SURF_METALLIC) * (vec3<f32>(1.0) - f);
-    let brdf     = kd * albedo / PI + specular;
-
-    let shadow   = shadowFactor(in.worldPos, nl);
-    let radiance = frame.lightColor.rgb * shadow;
-
-    var result = brdf * radiance * nl;
-    result    += vec3<f32>(0.2) * SURF_AO * albedo;
-
-    return vec4<f32>(pow(result, vec3<f32>(1.0 / 2.2)), texColor.a);
 }
 )";
 
@@ -376,9 +347,8 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
 // terrain_simple.vert + terrain.frag (palette path — the Terrain example uses
 // no color/splat/layer maps). The heightmap is r16float, the same GL_R16F
 // format the WebGL2 path samples (GfxFactory::UploadTextureR16F); r16float is
-// filterable core WebGPU. Shares group 0 (frame + dynamic draw slot) and
-// group 1 (texture + sampler) layouts with FORWARD_OPAQUE_WGSL so the pass
-// reuses _uniformBG and _getOrCreateTexBG.
+// filterable core WebGPU. Shares group 0 (frame + dynamic draw slot) with
+// FORWARD_OPAQUE_WGSL, whose frame has more at the end, so the pass reuses _uniformBG.
 // Terrain draw slots pack params at the draw-uniform offset 64:
 //   params = (height_scale, world_size, palette_index, unused)
 static const char* TERRAIN_WGSL = R"(

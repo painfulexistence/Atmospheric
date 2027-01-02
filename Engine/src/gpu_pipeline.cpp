@@ -116,6 +116,11 @@ GpuPipeline GpuPipelineBuilder::build() {
                 we.texture.viewDimension = WGPUTextureViewDimension_2D;
                 we.texture.multisampled = false;
                 break;
+            case GpuBGLEntry::Kind::DepthTextureCube:
+                we.texture.sampleType = WGPUTextureSampleType_Depth;
+                we.texture.viewDimension = WGPUTextureViewDimension_Cube;
+                we.texture.multisampled = false;
+                break;
             case GpuBGLEntry::Kind::ComparisonSampler:
                 we.sampler.type = WGPUSamplerBindingType_Comparison;
                 break;

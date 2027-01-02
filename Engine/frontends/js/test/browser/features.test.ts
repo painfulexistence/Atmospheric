@@ -317,6 +317,57 @@ for (const { backend, isolated, build } of setups) {
             await page.close();
         });
 
+        it('lights the 3D world with lamps, their shadows and what a surface is made of', async () => {
+            const { page } = await harness.open({ preference: backend });
+            const look = async (x: number, y: number): Promise<number[]> => {
+                const { data, width } = await harness.shoot(page);
+                return [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + 3)];
+            };
+            // From above again, 20 pixels to a unit, and nothing but the lamp for light.
+            const [x, y] = (await page.evaluate(() => {
+                const { world } = app;
+                const { width, height } = app.screen;
+                const fov = (2 * Math.atan(height / 40 / 10) * 180) / Math.PI;
+                world.spawn({ position: [0, 10, 0.01] }).addCamera({ fov, lookAt: [0, 0, 0] });
+                world.spawn().addLight({ type: 'directional', direction: [0, -1, 0], color: 0x000000 });
+                const box = world.createBox();
+                const floor = world.spawn({ position: [0, -0.5, 0], scale: [40, 1, 40] }).addMesh(box, world.createMaterial());
+                const lamp = world.spawn({ position: [0, 4, 0] });
+                lamp.addLight({ type: 'point', color: 0xff2020, intensity: 60, castShadow: true });
+                // Between the lamp and the floor to the right of it; seen from above it is at x = 1.
+                const board = world.spawn({ position: [1, 2, 0], scale: [0.6, 0.1, 3] }).addMesh(box, world.createMaterial());
+                Object.assign(window, { floor, lamp, board, box });
+                app.render();
+                return [width / 2, height / 2];
+            })) as [number, number];
+            type Scene = { floor: Atmos.Entity; lamp: Atmos.Entity; board: Atmos.Entity; box: Atmos.Mesh3D };
+            const change = (kind: string): Promise<void> =>
+                page.evaluate((kind) => {
+                    const { floor, lamp, board, box } = window as never as Scene;
+                    if (kind === 'board away') board.visible = false;
+                    if (kind === 'board back') board.visible = true;
+                    if (kind === 'lamp aside') lamp.x = -8;
+                    if (kind === 'metal') floor.addMesh(box, app.world.createMaterial({ metallic: 1, roughness: 0.9 }));
+                    app.render();
+                }, kind);
+
+            const lit = await look(x - 40, y);
+            expect(lit[0], 'red light').toBeGreaterThan(lit[1]! + 40);
+            // The board's shadow is twice as far out, on the right only.
+            const shaded = await look(x + 40, y);
+            expect(shaded[0]!).toBeLessThan(lit[0]! - 40);
+            await change('board away');
+            expect(Math.abs((await look(x + 40, y))[0]! - lit[0]!)).toBeLessThan(6);
+            await change('board back');
+            expect(await look(x + 40, y)).toEqual(shaded);
+            await change('metal');
+            const metal = await look(x - 40, y);
+            expect(metal[0], 'metal shines elsewhere').toBeLessThan(lit[0]! - 15);
+            await change('lamp aside');
+            expect((await look(x - 40, y))[0], 'further away').toBeLessThan(metal[0]!);
+            await page.close();
+        });
+
         it('keeps the places of 3D entities where the engine has them', async () => {
             const result = await page.evaluate(() => {
                 const { world } = app;
